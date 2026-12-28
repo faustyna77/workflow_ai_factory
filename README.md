@@ -4,6 +4,71 @@ Project-local, portable workflow for turning either a public product inspiration
 
 The portable source of truth is `.agents/skills/faustyna-workflow/SKILL.md`; `WORKFLOW.md` documents its lifecycle. Hermes-specific skill adapters live in `.hermes/skills/`.
 
+## Fabryka: od pomysłu do linku
+
+`faustyna` zamyka cały workflow w czarnej skrzynce. Podajesz pomysł i zmienne środowiskowe, odpowiadasz na kilka pytań (w tym: gdzie hostować), zatwierdzasz opis i dostajesz link do działającej aplikacji. Etapy workflow, prompty i artefakty zostają w środku.
+
+```text
+pomysł + zmienne → rozmowa → akceptacja → budowa i testy → GitHub + Vercel → link
+```
+
+### Czego potrzebujesz
+
+| Zmienna | Skąd |
+| --- | --- |
+| Dostęp do Claude | **Subskrypcja:** lokalnie wystarczy zalogowany Claude Code (`claude auth login`), w Dockerze `CLAUDE_CODE_OAUTH_TOKEN` z `claude setup-token`. **Albo** `ANTHROPIC_API_KEY` z [Claude Console](https://platform.claude.com); ustawiony klucz ma pierwszeństwo przed subskrypcją. |
+| `GITHUB_TOKEN` | [Token classic](https://github.com/settings/tokens) z `repo`. Niepotrzebny przy hostingu bez GitHuba. |
+| `VERCEL_TOKEN` | [Vercel → Tokens](https://vercel.com/account/tokens). Dla zespołu dodaj `VERCEL_TEAM_ID`. |
+
+Przy publikacji przez GitHuba zainstaluj raz [aplikację Vercel na GitHubie](https://github.com/apps/vercel) z dostępem do wszystkich repozytoriów. Bez niej Vercel nie zobaczy nowego repozytorium.
+
+### Na swoim komputerze
+
+```bash
+pip install -e .          # wymaga: Python 3.11+, claude, git, node, npm
+faustyna
+```
+
+`faustyna` otwiera fabrykę w przeglądarce. Wpisujesz pomysł i zmienne, raz odpowiadasz na pytania, zatwierdzasz i czekasz na link. Gotową aplikację możesz później zmienić przyciskiem na ekranie z linkiem; adres zostaje ten sam.
+
+- Klucze podajesz raz. Trafiają do magazynu haseł systemu (Pęk kluczy, Menedżer poświadczeń, Secret Service). Bez takiego magazynu fabryka pamięta je do zamknięcia.
+- Zamknięcie fabryki zatrzymuje budowę. Projekt można potem wznowić.
+
+To samo z terminala:
+
+```bash
+faustyna new "Strona do rezerwacji wizyt w salonie" --env-file moje.env
+faustyna change <id> "Dodaj przypomnienia SMS"
+faustyna resume <id> --env-file moje.env
+faustyna list
+```
+
+### Na serwerze
+
+Potrzebny jest serwer z Dockerem (VPS) albo platforma, która uruchamia `Dockerfile` ze stałymi dyskami na `/data` i `/home/agent`. Sama fabryka nie zadziała na Vercelu, bo agent pracuje dłużej, niż pozwalają jego funkcje.
+
+```bash
+cp .env.example .env      # ustaw FACTORY_ACCESS_TOKEN
+docker compose up -d --build
+```
+
+Aplikacja słucha na `127.0.0.1:8000`. Wystaw ją przez reverse proxy z HTTPS, bo przesyłasz przez nią klucze. W tej wersji klucze nie są zapisywane. CLI bez instalowania Node i Claude Code:
+
+```bash
+docker compose run --rm factory faustyna new "Strona do rezerwacji wizyt w salonie"
+```
+
+### Co warto wiedzieć
+
+- **Sekrety** nie trafiają do plików projektu ani do logów. Agent zna nazwy zmiennych, ale nie wartości; wyjątkiem jest klucz do modelu, bo na nim pracuje. Użyj osobnego klucza z limitem wydatków. Zmienne aplikacji są tylko w pamięci, więc po restarcie w trakcie budowy trzeba podać je ponownie.
+- **Publikację** wykonuje zwykły kod, nie agent, i dopiero po udanej weryfikacji. Istniejące repozytoria i projekty nie są nadpisywane.
+- **Subskrypcja** jest do własnego użytku. Jeśli fabryki używają inne osoby, ustaw klucz API. Po wyczerpaniu limitu subskrypcji projekt się zatrzyma i można go później wznowić.
+- **Koszt** modelu ogranicza `FACTORY_MAX_USD` (domyślnie 25 USD na projekt i tyle samo na każdą późniejszą zmianę). Model zmienisz przez `FACTORY_MODEL`.
+- **Dostęp** do wersji na serwerze daje jeden wspólny kod. Każdy, kto go zna, widzi wszystkie projekty i może wydawać środki z kluczy ustawionych na serwerze. To narzędzie dla Ciebie lub zaufanego zespołu, nie publiczny serwis.
+- **Wersja lokalna** uruchamia agenta na Twoim koncie systemowym w trybie `auto`. Pełną izolację daje obraz Docker.
+
+Testy: `pip install -e '.[test]' && python -m unittest discover tests`
+
 ## Portable flow
 
 1. `start`

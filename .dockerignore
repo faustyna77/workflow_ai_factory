@@ -1,0 +1,7 @@
+*
+!pyproject.toml
+!factory
+!.agents
+!.claude/skills
+!context/templates
+**/__pycache__

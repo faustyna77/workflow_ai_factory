@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faustyna</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f6f3, #131714); --surface: light-dark(#ffffff, #1b211d);
+  --ink: light-dark(#17211a, #e8eee9); --muted: light-dark(#56635a, #98a69c);
+  --line: light-dark(#d5dcd6, #323b35); --accent: light-dark(#0b6b43, #58c990);
+  --on-accent: light-dark(#ffffff, #0c1a12); --bad: light-dark(#a3271c, #f39a90);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, sans-serif; }
+header, main { max-width: 42rem; margin: 0 auto; padding: 1rem; }
+header { display: flex; gap: .5rem; align-items: center; }
+#home { margin-right: auto; border: 0; background: none; padding: .4rem 0; font-size: 1.1rem; }
+h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); line-height: 1.15; letter-spacing: -.02em; margin: 1rem 0; text-wrap: balance; }
+h2 { font-size: 1.1rem; margin: 2rem 0 .4rem; } h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
+p { margin: .4rem 0; overflow-wrap: anywhere; } ul { margin: .25rem 0; padding-left: 1.25rem; }
+a { color: var(--accent); overflow-wrap: anywhere; }
+label, legend { display: block; font-weight: 600; margin: 1.25rem 0 .35rem; padding: 0; }
+fieldset { border: 0; margin: 1.5rem 0 0; padding: 0; min-width: 0; }
+.hint { color: var(--muted); font-size: .9rem; font-weight: 400; margin: .25rem 0; }
+input, textarea { width: 100%; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: .6rem .75rem; }
+textarea { resize: vertical; }
+.mono { font-family: ui-monospace, monospace; font-size: .9rem; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button, .button { font: inherit; font-weight: 600; min-height: 42px; padding: .45rem 1.1rem; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: inherit; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: .55; cursor: default; }
+.actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.5rem; }
+.options { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .4rem; }
+.options button { font-weight: 400; text-align: left; padding: .3rem .8rem; }
+.options button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.stages { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; list-style: none; padding: 0; margin: 0 0 1.5rem; }
+.stages li { border-top: 3px solid var(--line); padding-top: .4rem; color: var(--muted); font-size: .9rem; }
+.stages .past { border-color: var(--accent); } .stages [aria-current] { border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.step { color: var(--muted); } .step.now { color: var(--ink); font-weight: 600; }
+.link { font-size: 1.35rem; font-weight: 600; margin: 1rem 0; }
+.list { list-style: none; padding: 0; } .list li { border-top: 1px solid var(--line); }
+.list button { width: 100%; justify-content: space-between; gap: 1rem; border: 0; background: none; border-radius: 0; padding: .7rem 0; font-weight: 400; text-align: left; }
+.list span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; } .list span:last-child { white-space: nowrap; }
+.error { color: var(--bad); overflow-wrap: anywhere; } #error:empty { display: none; }
+summary { cursor: pointer; font-weight: 600; margin-top: 1.25rem; }
+@media (prefers-reduced-motion: no-preference) {
+  .now::after { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-left: .6rem; border-radius: 50%; background: var(--accent); animation: pulse 1.4s infinite; }
+  @keyframes pulse { 50% { opacity: .2; } }
+}
+</style>
+</head>
+<body>
+<header><button id="home">Faustyna</button><button id="keys" hidden>Klucze</button><button id="logout" hidden>Wyloguj</button></header>
+<main><div id="view"></div><p id="error" class="error" role="alert"></p></main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const view = $("view"), errorBox = $("error");
+const STAGES = [["interview", "Pytania"], ["approval", "Zgoda"], ["build", "Budowa"], ["deploy", "Publikacja"]];
+const STATUS = { ready: "w kolejce", running: "w budowie", waiting: "czeka na Ciebie", failed: "zatrzymany", done: "gotowy" };
+const KEY_HELP = { GITHUB_TOKEN: "Token classic z uprawnieniem repo: github.com/settings/tokens", VERCEL_TOKEN: "vercel.com/account/tokens",
+  VERCEL_TEAM_ID: "Tylko dla zespołu na Vercelu.", ANTHROPIC_API_KEY: "Opcjonalnie, zamiast subskrypcji Claude. Ustawiony klucz ma pierwszeństwo i jest rozliczany osobno." };
+const active = job => job.status === "running" || job.status === "ready";
+let token = "", config = {}, job = null, epoch = 0, timer = 0;
+
+function stored(write, persistent) {
+  try {
+    if (write === undefined) return sessionStorage.getItem("token") || localStorage.getItem("token") || "";
+    sessionStorage.removeItem("token"); localStorage.removeItem("token");
+    if (write) (persistent ? localStorage : sessionStorage).setItem("token", write);
+  } catch {}
+  return write || "";
+}
+function h(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node && key !== "list") node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== ""));
+  return node;
+}
+function fail(error) { errorBox.textContent = error.message; }
+async function api(path, body) {
+  let response;
+  try {
+    response = await fetch("/api/" + path, { method: body ? "POST" : "GET",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  } catch { throw new Error("Brak połączenia z fabryką. Sprawdź, czy jest uruchomiona."); }
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => ({}));
+  if (response.ok) return data;
+  const error = new Error(typeof data.detail === "string" ? data.detail : "Sprawdź wprowadzone dane.");
+  error.status = response.status;
+  throw error;
+}
+async function guarded(button, action) {
+  errorBox.textContent = "";
+  if (button) button.disabled = true;
+  try { await action(); } catch (error) { fail(error); } finally { if (button) button.disabled = false; }
+}
+function form(action, ...children) {
+  return h("form", { onsubmit(event) { event.preventDefault(); guarded(event.submitter, action); } }, ...children);
+}
+function envDetails(label, hint) {
+  const area = h("textarea", { className: "mono", rows: 4, spellcheck: false, autocomplete: "off", "aria-label": label, placeholder: "NAZWA=wartość" });
+  return { area, node: h("details", {}, h("summary", {}, label), h("p", { className: "hint" }, hint), area) };
+}
+function secretInputs(names, required, help) {
+  const inputs = names.map(name => [name, h("input", { id: "v-" + name, type: "password", autocomplete: "off", required: required.includes(name) })]);
+  return {
+    nodes: inputs.map(([name, input]) => [h("label", { htmlFor: input.id }, name + (input.required ? "" : " (opcjonalna)")), input,
+      help[name] ? h("p", { className: "hint" }, help[name]) : null]),
+    env: extra => [extra, ...inputs.filter(([, i]) => i.value.trim()).map(([n, i]) => `${n}="${i.value.trim()}"`)].join("\n"),
+    async remember() {
+      const values = Object.fromEntries(inputs.filter(([n, i]) => n in KEY_HELP && i.value.trim()).map(([n, i]) => [n, i.value.trim()]));
+      if (config.local && Object.keys(values).length) { await api("keys", { values }); }
+    },
+  };
+}
+function go(id) {
+  const next = id ? "#" + id : "#";
+  if (location.hash === next || (!id && !location.hash)) route(); else location.hash = next;
+}
+
+async function refreshConfig() {
+  config = await api("projects");
+  $("keys").hidden = !config.local;
+  $("logout").hidden = config.local;
+}
+
+function loginView() {
+  const input = h("input", { id: "code", type: "password", required: true, autocomplete: "current-password" });
+  view.replaceChildren(h("h1", {}, "Zaloguj się"), form(async () => {
+    token = input.value.trim();
+    try { await api("projects"); } catch (error) { token = ""; throw error; }
+    stored(token); route();
+  }, h("label", { htmlFor: "code" }, "Kod dostępu"), input, h("div", { className: "actions" }, h("button", { className: "primary" }, "Dalej"))));
+  input.focus();
+}
+function newView() {
+  const idea = h("textarea", { id: "idea", required: true, minLength: 3, rows: 5, placeholder: "Np. strona do rezerwacji wizyt dla małego salonu fryzjerskiego" });
+  const missing = ["GITHUB_TOKEN", "VERCEL_TOKEN"].filter(n => !config.preset.includes(n));
+  if (!config.model_ready) missing.unshift("ANTHROPIC_API_KEY");
+  const env = h("textarea", { id: "env", className: "mono", rows: 5, spellcheck: false, autocomplete: "off", placeholder: [...missing, "DATABASE_URL"].map(n => n + "=...").join("\n") });
+  view.replaceChildren(h("h1", {}, "Co chcesz zbudować?"),
+    form(async () => go((await api("projects", { idea: idea.value, env: env.value })).id),
+      h("label", { htmlFor: "idea" }, "Opis projektu"), idea, h("label", { htmlFor: "env" }, "Zmienne środowiskowe"), env,
+      h("p", { className: "hint" }, (missing.length ? `Do publikacji potrzebne: ${missing.join(", ")}. ` : "") + "Dodaj też zmienne swojej aplikacji, po jednej w linii. O brakujące zapytam przed budową."),
+      !config.model_ready && config.local ? h("p", { className: "hint" }, "Zamiast ANTHROPIC_API_KEY możesz użyć subskrypcji: wpisz w terminalu claude auth login i odśwież stronę.") : null,
+      h("div", { className: "actions" }, h("button", { className: "primary" }, "Dalej"))),
+    ...(config.projects.length ? [h("h2", {}, "Twoje aplikacje"), h("ul", { className: "list" }, config.projects.map(p => h("li", {},
+      h("button", { onclick: () => go(p.id) }, h("span", {}, p.title), h("span", { className: "hint" }, STATUS[p.status])))))] : []));
+}
+function keysView() {
+  const names = Object.keys(KEY_HELP), inputs = names.map(name => h("input", { id: "k-" + name, type: "password", autocomplete: "off",
+    placeholder: config.preset.includes(name) ? "zapisany" : "" }));
+  const save = async values => { await api("keys", { values }); await refreshConfig(); keysView(); };
+  view.replaceChildren(h("h1", {}, "Klucze"), h("p", {}, config.keys_persist
+    ? "Zapisuję je w magazynie haseł Twojego systemu."
+    : "Ten komputer nie ma dostępnego magazynu haseł, więc klucze pamiętam tylko do zamknięcia fabryki."),
+    form(() => save(Object.fromEntries(inputs.map((input, i) => [names[i], input.value.trim()]).filter(([, v]) => v))),
+      names.map((name, i) => [h("label", { htmlFor: "k-" + name }, name), inputs[i], h("p", { className: "hint" }, KEY_HELP[name]),
+        config.preset.includes(name) ? h("button", { type: "button", onclick: e => guarded(e.target, () => save({ [name]: "" })) }, "Usuń") : null]),
+      h("div", { className: "actions" }, h("button", { className: "primary" }, "Zapisz"))));
+}
+
+function stages() {
+  const at = job.phase === "done" ? STAGES.length : STAGES.findIndex(([id]) => id === job.phase);
+  return h("ol", { className: "stages" }, STAGES.map(([, label], i) => h("li", { className: i < at ? "past" : "", ...(i === at ? { "aria-current": "step" } : {}) }, label)));
+}
+function progressCard() {
+  const steps = [];
+  for (const entry of job.timeline.slice().reverse()) { if (entry.kind !== "step") break; steps.unshift(entry.text); }
+  if (job.status === "ready") steps.push("W kolejce");
+  return h("div", {}, h("div", { "aria-live": "polite" }, steps.map((text, i) => h("p", { className: "step" + (i === steps.length - 1 ? " now" : "") }, text))),
+    job.phase === "interview" ? null : h("p", { className: "hint" }, config.local ? "Możesz zamknąć tę kartę, ale zostaw fabrykę włączoną w terminalu. Link pojawi się tutaj." : "Możesz zamknąć tę stronę. Link pojawi się tutaj."),
+    h("div", { className: "actions" }, h("button", { onclick: e => guarded(e.target, () => api(`projects/${job.id}/cancel`, {})) }, "Zatrzymaj")));
+}
+function resultCard() {
+  const text = h("textarea", { id: "change", rows: 3, required: true, "aria-label": "Co zmienić" });
+  return h("div", {}, h("p", { className: "link" }, h("a", { href: job.url, target: "_blank", rel: "noopener" }, job.url)), h("p", {}, job.summary),
+    job.repo_url ? h("p", {}, "Kod: ", h("a", { href: job.repo_url, target: "_blank", rel: "noopener" }, job.repo_url)) : null,
+    h("div", { className: "actions" }, h("a", { className: "button primary", href: job.url, target: "_blank", rel: "noopener" }, "Otwórz aplikację")),
+    h("details", {}, h("summary", {}, "Zmień coś w aplikacji"), form(() => act("change", { text: text.value }), text,
+      h("p", { className: "hint" }, "Po udanych testach zmiana zostanie opublikowana pod tym samym adresem."),
+      h("div", { className: "actions" }, h("button", {}, "Wprowadź zmianę")))));
+}
+function questionsCard() {
+  const answers = {};
+  const fields = job.questions.map((q, i) => {
+    const input = h("textarea", { rows: 2, placeholder: q.suggestion, "aria-label": q.question, oninput() { answers[q.id] = input.value; sync(); } });
+    const chips = q.options.map(option => h("button", { type: "button", onclick() {
+      input.value = answers[q.id] = input.value === option ? "" : option; sync(); } }, option));
+    const sync = () => chips.forEach((c, n) => c.setAttribute("aria-pressed", String(input.value === q.options[n])));
+    sync();
+    return h("fieldset", {}, h("legend", {}, q.question), chips.length ? h("div", { className: "options" }, chips) : null, input);
+  });
+  return h("div", {}, h("h2", {}, "Kilka pytań"), h("p", { className: "hint" }, "Puste pole oznacza zgodę na propozycję widoczną w polu."),
+    form(() => act("answers", { answers }), fields, h("div", { className: "actions" }, h("button", { className: "primary" }, "Wyślij odpowiedzi"))));
+}
+function approvalCard() {
+  const b = job.brief, host = b.hosting;
+  const list = (title, items) => items.length ? [h("h3", {}, title), h("ul", {}, items.map(i => h("li", {}, i)))] : null;
+  const names = [...new Set([...job.missing_env, ...b.env.filter(e => !e.required).map(e => e.name)])];
+  const secrets = secretInputs(names, job.missing_env, { ...KEY_HELP, ...Object.fromEntries(b.env.map(e => [e.name, e.description])) });
+  const feedback = h("textarea", { rows: 3, required: true, "aria-label": "Co poprawić" });
+  const extra = envDetails("Dodaj lub popraw inne zmienne", "Format NAZWA=wartość. Nowa wartość zastępuje poprzednią.");
+  return h("div", {}, h("p", {}, b.summary), h("details", {}, h("summary", {}, "Szczegóły projektu"), list("Jak to działa", b.user_flow), list("Funkcje", b.features),
+    list("Poza zakresem", b.non_goals), h("h3", {}, "Wygląd"), h("p", {}, b.design), h("h3", {}, "Technologia"), h("p", {}, b.stack)),
+    h("h2", {}, "Co utworzę"), h("ul", {},
+      host.provider === "vercel-github" ? h("li", {}, `Nowe ${host.repo_private ? "prywatne" : "publiczne"} repozytorium GitHub: ${host.project_name}`) : null,
+      h("li", {}, `Nowy projekt Vercel: ${host.project_name}, region ${host.region}, z publicznym linkiem`), h("li", {}, `Koszt hostingu: ${host.monthly_cost}`)),
+    form(async () => { await act("approve", { env: secrets.env(extra.area.value) }); await secrets.remember(); },
+      names.length ? h("h2", {}, "Brakujące zmienne") : null, secrets.nodes, extra.node,
+      h("div", { className: "actions" }, h("button", { className: "primary" }, "Zbuduj i opublikuj"))),
+    h("details", {}, h("summary", {}, "Popraw opis projektu"), form(() => act("revise", { text: feedback.value }), feedback,
+      h("div", { className: "actions" }, h("button", {}, "Popraw")))));
+}
+function supplyCard() {
+  const secrets = secretInputs(job.missing_env, job.missing_env, { ...KEY_HELP, ...Object.fromEntries(job.brief.env.map(e => [e.name, e.description])) });
+  return h("div", {}, h("h2", {}, "Gotowe do publikacji"), h("p", {}, "Aplikacja potrzebuje jeszcze tych wartości."),
+    form(async () => { await act("supply", { env: secrets.env("") }); await secrets.remember(); }, secrets.nodes,
+      h("div", { className: "actions" }, h("button", { className: "primary" }, "Opublikuj"))));
+}
+function failedCard() {
+  const env = envDetails("Podaj zmienne ponownie", "Potrzebne po ponownym uruchomieniu fabryki albo gdy któraś wartość była błędna.");
+  const limit = h("input", { id: "limit", type: "number", min: 1, max: 1000, step: 1, placeholder: String(job.max_usd) });
+  return h("div", {}, h("p", { className: "error" }, job.error),
+    form(() => act("resume", { env: env.area.value, max_usd: limit.value ? Number(limit.value) : null }), env.node,
+      h("label", { htmlFor: "limit" }, "Limit zużycia modelu (USD)"), limit, h("p", { className: "hint" }, `Zużyto około ${job.cost_usd.toFixed(2)} z ${job.max_usd} USD.`), job.url ? h("p", { className: "hint" }, "Poprzednia wersja nadal działa: ", h("a", { href: job.url, target: "_blank", rel: "noopener" }, job.url)) : null,
+      h("div", { className: "actions" }, h("button", { className: "primary" }, "Wznów"))));
+}
+async function act(action, body) {
+  const id = job.id, updated = await api(`projects/${id}/${action}`, body);
+  if (job && job.id === id) { job = updated; render(); poll(); }
+}
+function render() {
+  const screen = active(job) ? progressCard() : job.status === "done" ? resultCard() : job.status === "failed" ? failedCard()
+    : job.phase === "approval" ? approvalCard() : job.phase === "deploy" ? supplyCard() : questionsCard();
+  view.replaceChildren(h("h1", {}, job.brief ? job.brief.title : job.idea.length > 90 ? job.idea.slice(0, 90) + "…" : job.idea), stages(), screen);
+}
+function poll() {
+  clearTimeout(timer);
+  if (!active(job)) return;
+  const current = epoch, id = job.id;
+  timer = setTimeout(async () => {
+    try {
+      const fresh = await api("projects/" + id);
+      if (current !== epoch) return;
+      errorBox.textContent = "";
+      if (fresh.updated !== job.updated) { job = fresh; render(); }
+    } catch (error) { if (current !== epoch) return; fail(error); }
+    poll();
+  }, 2500);
+}
+async function route() {
+  clearTimeout(timer); epoch++;
+  const given = location.hash.match(/^#token=([\w-]+)$/);
+  if (given) { token = stored(given[1], true); history.replaceState(null, "", location.pathname); }
+  const current = epoch, id = location.hash.slice(1);
+  job = null; errorBox.textContent = ""; view.replaceChildren();
+  if (!token) { $("keys").hidden = $("logout").hidden = true; return loginView(); }
+  try {
+    if (id && id !== "keys") job = await api("projects/" + id);
+    if (current !== epoch) return;
+    await refreshConfig();
+    if (current !== epoch) return;
+    if (job) { render(); poll(); } else if (id === "keys" && config.local) keysView(); else newView();
+  } catch (error) { if (error.status === 401) { token = stored(""); return route(); } fail(error); }
+}
+$("home").onclick = () => go("");
+$("keys").onclick = () => go("keys");
+$("logout").onclick = () => { token = stored(""); go(""); };
+addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

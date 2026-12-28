@@ -1,0 +1,24 @@
+services:
+  factory:
+    build: .
+    image: faustyna-factory
+    restart: unless-stopped
+    ports:
+      # Put an HTTPS reverse proxy in front; secrets travel through this port.
+      - "127.0.0.1:${FACTORY_PORT:-8000}:8000"
+    environment:
+      FACTORY_ACCESS_TOKEN: ${FACTORY_ACCESS_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      VERCEL_TOKEN: ${VERCEL_TOKEN:-}
+      VERCEL_TEAM_ID: ${VERCEL_TEAM_ID:-}
+      FACTORY_MODEL: ${FACTORY_MODEL:-}
+      FACTORY_MAX_USD: ${FACTORY_MAX_USD:-25}
+      FACTORY_CONCURRENCY: ${FACTORY_CONCURRENCY:-1}
+    volumes:
+      - data:/data
+      - agent-home:/home/agent
+volumes:
+  data:
+  agent-home:
