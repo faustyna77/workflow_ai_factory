@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from factory.agent import has_model_access
 from factory.engine import Engine, Store
 from factory.secrets import Secrets, parse_env
 
+MIN_NODE = 22
 STATUS = {
     "ready": "wstrzymany", "running": "w toku", "waiting": "czeka na Ciebie",
     "failed": "zatrzymany", "done": "gotowy",
@@ -131,11 +134,39 @@ def drive(engine: Engine, job: dict, secrets: Secrets) -> int:
     return 1
 
 
+def node_major() -> int:
+    try:
+        version = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=20).stdout
+        return int(version.strip().lstrip("v").split(".")[0])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def prepare_path() -> None:
+    """Find Claude Code before the shell is reloaded, and use our own Node.js if the computer has none or an old one."""
+    path = os.environ.get("PATH", os.defpath)
+    own = Path(sys.prefix) / "bin"
+    if (own / "node").exists() and node_major() < MIN_NODE:
+        path = f"{own}{os.pathsep}{path}"
+    os.environ["PATH"] = f"{path}{os.pathsep}{Path.home() / '.local/bin'}"
+
+
+def log_in() -> None:
+    """Offer the Claude login on first start. Declining is fine: the page also takes an API key."""
+    if sys.stdin.isatty() and not has_model_access(Secrets({})):
+        print("Zaloguj się na swoje konto Claude. Zaraz otworzy się przeglądarka.", flush=True)
+        try:
+            subprocess.run(["claude", "auth", "login"])
+        except KeyboardInterrupt:
+            print()
+
+
 def preflight() -> None:
+    prepare_path()
     missing = [name for name in ("claude", "git", "node", "npm") if not shutil.which(name)]
     if missing:
         raise FactoryError(
-            f"Brakuje programów: {', '.join(missing)}. Zainstaluj je albo użyj obrazu Docker (patrz README).")
+            f"Brakuje programów: {', '.join(missing)}. Zainstaluj je i spróbuj ponownie.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -164,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command is None:
             preflight()
+            secret_store.open_vault()
+            log_in()
             from factory.server import open_local
             open_local()
             return 0

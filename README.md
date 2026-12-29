@@ -43,6 +43,16 @@ faustyna resume <id> --env-file moje.env
 faustyna list
 ```
 
+### Strona pobierania i instalator
+
+```bash
+python scripts/build_site.py https://twoj-adres
+```
+
+W `dist/site` powstaje statyczna strona z komendą `curl -fsSL https://twoj-adres/install.sh | bash` i paczką programu. Instalator nie korzysta z tego repozytorium. Sam pobiera Pythona, Node.js i Claude Code, jeśli ich brakuje; wymaga tylko `git`. Nową wersję wydajesz, budując stronę i publikując ją ponownie.
+
+Paczka zawiera pliki workflow w czytelnej postaci. Na stronie ich nie widać, ale osoba techniczna znajdzie je na swoim dysku. Pełne ukrycie daje tylko wersja na serwerze.
+
 ### Na serwerze
 
 Potrzebny jest serwer z Dockerem (VPS) albo platforma, która uruchamia `Dockerfile` ze stałymi dyskami na `/data` i `/home/agent`. Sama fabryka nie zadziała na Vercelu, bo agent pracuje dłużej, niż pozwalają jego funkcje.

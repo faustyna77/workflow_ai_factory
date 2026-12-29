@@ -21,7 +21,9 @@ from factory import FactoryError, prompts, publish
 from factory.agent import DEFAULT_MODEL, Agent, AgentFailed, Cancelled, agent_account
 from factory.secrets import Secrets
 
-SOURCE = Path(__file__).resolve().parents[1]
+# The installed package carries its own copy; a checkout uses the files next to it.
+_BUNDLE = Path(__file__).resolve().parent / "bundle"
+SOURCE = _BUNDLE if _BUNDLE.is_dir() else Path(__file__).resolve().parents[1]
 WORKFLOW_FILES = (".agents/skills", ".claude/skills", "context/templates")
 MAX_VERIFY_NUDGES = 3
 MAX_REPAIRS = 3
