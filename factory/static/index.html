@@ -37,9 +37,29 @@ button:disabled { opacity: .55; cursor: default; }
 .options { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .4rem; }
 .options button { font-weight: 400; text-align: left; padding: .3rem .8rem; }
 .options button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.stages { display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; list-style: none; padding: 0; margin: 0 0 1.5rem; }
+.stages { display: grid; grid-template-columns: repeat(5, 1fr); gap: .5rem; list-style: none; padding: 0; margin: 0 0 1.5rem; }
 .stages li { border-top: 3px solid var(--line); padding-top: .4rem; color: var(--muted); font-size: .9rem; }
 .stages .past { border-color: var(--accent); } .stages [aria-current] { border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.wide { max-width: 80rem; }
+.variants { display: grid; grid-template-columns: repeat(3, 1fr); gap: .75rem; margin: 1rem 0; }
+.variants button { display: block; padding: 0; overflow: hidden; text-align: left; font-weight: 400; }
+.variants button[aria-pressed=true] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.variants span { display: block; padding: .5rem .75rem; } .variants .hint { padding-top: 0; margin: 0; }
+.variants .thumb { padding: 0; } .thumb { display: block; position: relative; aspect-ratio: 3 / 2; overflow: hidden; background: #fff; border-bottom: 1px solid var(--line); }
+.thumb iframe { position: absolute; top: 0; left: 0; width: 1200px; height: 800px; border: 0; transform-origin: 0 0; pointer-events: none; }
+.approved { max-width: 26rem; border: 1px solid var(--line); border-radius: 8px; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .75rem 0; }
+.toolbar button { font-weight: 400; min-height: 38px; padding: .3rem .75rem; }
+.toolbar button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.toolbar .name { font-weight: 600; min-width: 9rem; overflow-wrap: anywhere; }
+.toolbar label { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; margin: 0; }
+.toolbar input { width: 2.4rem; height: 2.2rem; padding: .15rem; }
+.stage { position: relative; height: min(72vh, 800px); overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.stage iframe { position: absolute; top: 0; border: 0; background: #fff; transform-origin: 0 0; }
+@media (max-width: 40rem) {
+  .stages { gap: .3rem; } .stages li { font-size: .72rem; }
+  .variants { grid-template-columns: 1fr; } .variants .thumb { aspect-ratio: 2 / 1; }
+}
 .step { color: var(--muted); } .step.now { color: var(--ink); font-weight: 600; }
 .link { font-size: 1.35rem; font-weight: 600; margin: 1rem 0; }
 .list { list-style: none; padding: 0; } .list li { border-top: 1px solid var(--line); }
@@ -60,12 +80,12 @@ summary { cursor: pointer; font-weight: 600; margin-top: 1.25rem; }
 "use strict";
 const $ = id => document.getElementById(id);
 const view = $("view"), errorBox = $("error");
-const STAGES = [["interview", "Pytania"], ["approval", "Zgoda"], ["build", "Budowa"], ["deploy", "Publikacja"]];
+const STAGES = [["interview", "Pytania"], ["design", "Wygląd"], ["approval", "Zgoda"], ["build", "Budowa"], ["deploy", "Publikacja"]];
 const STATUS = { ready: "w kolejce", running: "w budowie", waiting: "czeka na Ciebie", failed: "zatrzymany", done: "gotowy" };
 const KEY_HELP = { GITHUB_TOKEN: "Token classic z uprawnieniem repo: github.com/settings/tokens", VERCEL_TOKEN: "vercel.com/account/tokens",
   VERCEL_TEAM_ID: "Tylko dla zespołu na Vercelu.", ANTHROPIC_API_KEY: "Opcjonalnie, zamiast subskrypcji Claude. Ustawiony klucz ma pierwszeństwo i jest rozliczany osobno." };
 const active = job => job.status === "running" || job.status === "ready";
-let token = "", config = {}, job = null, epoch = 0, timer = 0;
+let token = stored(), config = {}, job = null, epoch = 0, timer = 0;
 
 function stored(write, persistent) {
   try {
@@ -179,7 +199,7 @@ function progressCard() {
   for (const entry of job.timeline.slice().reverse()) { if (entry.kind !== "step") break; steps.unshift(entry.text); }
   if (job.status === "ready") steps.push("W kolejce");
   return h("div", {}, h("div", { "aria-live": "polite" }, steps.map((text, i) => h("p", { className: "step" + (i === steps.length - 1 ? " now" : "") }, text))),
-    job.phase === "interview" ? null : h("p", { className: "hint" }, config.local ? "Możesz zamknąć tę kartę, ale zostaw fabrykę włączoną w terminalu. Link pojawi się tutaj." : "Możesz zamknąć tę stronę. Link pojawi się tutaj."),
+    job.phase === "interview" || job.phase === "design" ? null : h("p", { className: "hint" }, config.local ? "Możesz zamknąć tę kartę, ale zostaw fabrykę włączoną w terminalu. Link pojawi się tutaj." : "Możesz zamknąć tę stronę. Link pojawi się tutaj."),
     h("div", { className: "actions" }, h("button", { onclick: e => guarded(e.target, () => api(`projects/${job.id}/cancel`, {})) }, "Zatrzymaj")));
 }
 function resultCard() {
@@ -204,6 +224,192 @@ function questionsCard() {
   return h("div", {}, h("h2", {}, "Kilka pytań"), h("p", { className: "hint" }, "Puste pole oznacza zgodę na propozycję widoczną w polu."),
     form(() => act("answers", { answers }), fields, h("div", { className: "actions" }, h("button", { className: "primary" }, "Wyślij odpowiedzi"))));
 }
+// Runs inside the sandboxed mockup frame, so it can only talk to the page through messages.
+function mockupEditor() {
+  const root = document.documentElement, own = document.currentScript, COLORS = ["--background", "--surface", "--text", "--accent"];
+  own.dataset.editor = ""; document.head.append(own);
+  const add = tag => { const node = document.createElement(tag); node.dataset.editor = ""; root.append(node); return node; };
+  add("style").textContent = `[data-block] { cursor: grab; } [data-block]:hover { outline: 1px dashed #d6006c; outline-offset: -1px; }
+    [data-block][data-on] { outline: 2px solid #d6006c; outline-offset: -2px; } [data-block][data-drag] { opacity: .4; } [contenteditable] { cursor: text; }`;
+  const mark = add("div");
+  mark.style.cssText = "position:fixed;z-index:2147483647;background:#d6006c;border-radius:2px;pointer-events:none;display:none";
+  let on = null, drag = null, drop = null, editing = null, history = [];
+  const block = node => node && node.closest ? node.closest("[data-block]") : null;
+  const near = (node, step) => { do node = step < 0 ? node.previousElementSibling : node.nextElementSibling; while (node && node.matches("style, script")); return node; };
+  const snapshot = () => [document.body.innerHTML, root.style.cssText];
+  const prepare = () => document.querySelectorAll("[data-block]").forEach(node => { node.tabIndex = 0; });
+  function state() {
+    const css = getComputedStyle(root), colors = {};
+    for (const name of COLORS) {
+      const value = css.getPropertyValue(name).trim().replace(/^#(.)(.)(.)$/, "#$1$1$2$2$3$3");
+      if (/^#[0-9a-f]{6}$/i.test(value)) colors[name] = value;
+    }
+    parent.postMessage({ kind: "state", colors, undo: history.length > 0, block: on && on.isConnected ? { name: on.dataset.block,
+      first: !near(on, -1), last: !near(on, 1), top: !block(on.parentElement) } : null }, "*");
+  }
+  function publish() {
+    const copy = root.cloneNode(true);
+    copy.querySelectorAll("[data-editor]").forEach(node => node.remove());
+    copy.querySelectorAll("[data-block], [contenteditable]").forEach(node => {
+      for (const name of ["tabindex", "contenteditable", "data-on", "data-drag"]) node.removeAttribute(name); });
+    parent.postMessage({ kind: "html", html: "<!doctype html>\n" + copy.outerHTML }, "*");
+    state();
+  }
+  function select(node) {
+    if (on) on.removeAttribute("data-on");
+    on = node; if (on) on.dataset.on = "";
+    state();
+  }
+  function change(action) { history.push(snapshot()); action(); publish(); }
+  function endText() {
+    if (!editing) return;
+    const node = editing; editing = null; node.removeAttribute("contenteditable"); publish();
+  }
+  function editText(node) {
+    endText(); history.push(snapshot()); editing = node;
+    try { node.contentEditable = "plaintext-only"; } catch { node.contentEditable = "true"; }
+    node.focus(); getSelection().selectAllChildren(node); state();
+  }
+  function place(target, x, y) {
+    const box = target.getBoundingClientRect(), other = near(target, 1) || near(target, -1), next = other && other.getBoundingClientRect();
+    const inRow = next && Math.min(box.bottom, next.bottom) - Math.max(box.top, next.top) > Math.min(box.height, next.height) / 2;
+    const before = inRow ? x < box.left + box.width / 2 : y < box.top + box.height / 2;
+    drop = { target, before };
+    Object.assign(mark.style, { display: "block" }, inRow
+      ? { left: (before ? box.left : box.right) - 2 + "px", top: box.top + "px", width: "4px", height: box.height + "px" }
+      : { left: box.left + "px", top: (before ? box.top : box.bottom) - 2 + "px", width: box.width + "px", height: "4px" });
+  }
+  function endDrag() {
+    if (drag) drag.node.removeAttribute("data-drag");
+    drag = drop = null; mark.style.display = "none";
+  }
+  addEventListener("pointerdown", event => {
+    if (editing && editing.contains(event.target)) return;
+    endText();
+    const node = block(event.target);
+    select(node);
+    if (event.pointerType === "touch" || event.button) return; // touch scrolls; the buttons above move elements
+    event.preventDefault(); if (node) node.focus({ preventScroll: true });
+    if (node) drag = { node, x: event.clientX, y: event.clientY, moving: false };
+  }, true);
+  addEventListener("pointermove", event => {
+    if (!drag) return;
+    if (!drag.moving) {
+      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6) return;
+      drag.moving = true; drag.node.dataset.drag = ""; root.setPointerCapture(event.pointerId);
+    }
+    if (event.clientY < 50) scrollBy(0, -20); else if (event.clientY > innerHeight - 50) scrollBy(0, 20);
+    const target = block(document.elementFromPoint(event.clientX, event.clientY));
+    if (target && !target.contains(drag.node) && !drag.node.contains(target)) place(target, event.clientX, event.clientY);
+    else if (target && drag.node.contains(target)) { drop = null; mark.style.display = "none"; } // gaps keep the last place
+  }, true);
+  addEventListener("pointerup", () => {
+    const move = drag && drag.moving && drop && { node: drag.node, ...drop };
+    endDrag();
+    if (move) change(() => move.target[move.before ? "before" : "after"](move.node));
+  }, true);
+  addEventListener("pointercancel", endDrag, true);
+  for (const type of ["click", "submit", "dragstart"]) addEventListener(type, event => event.preventDefault(), true);
+  addEventListener("dblclick", event => { if (!editing && event.target.closest("body *") && event.target.textContent.trim()) editText(event.target); }, true);
+  addEventListener("focusin", event => { if (!editing && event.target !== on && event.target.matches("[data-block]")) select(event.target); });
+  addEventListener("focusout", event => { if (event.target === editing) endText(); });
+  addEventListener("keydown", event => { if (event.key === "Escape") { endDrag(); endText(); } });
+  const actions = {
+    move(by) { const other = on && near(on, by); if (other) { change(() => other[by < 0 ? "before" : "after"](on)); on.scrollIntoView({ block: "nearest" }); } },
+    up() { const outer = on && block(on.parentElement); if (outer) select(outer); },
+    remove() { if (on) { const node = on; on = null; change(() => node.remove()); } },
+    text() { if (on) editText(on); },
+    color({ name, value, start }) { if (COLORS.includes(name)) { if (start) history.push(snapshot()); root.style.setProperty(name, value); publish(); } },
+    undo() {
+      endText();
+      const last = history.pop(); if (!last) return;
+      on = null; [document.body.innerHTML, root.style.cssText] = last;
+      document.querySelectorAll("[data-on]").forEach(node => node.removeAttribute("data-on"));
+      document.querySelectorAll("[contenteditable]").forEach(node => node.removeAttribute("contenteditable"));
+      prepare(); publish();
+    },
+  };
+  addEventListener("message", event => { if (event.source === parent && Object.hasOwn(actions, event.data.do)) actions[event.data.do](event.data.value); });
+  prepare(); state();
+}
+let onFrame = null;
+addEventListener("message", event => { if (onFrame) onFrame(event); });
+const observer = new ResizeObserver(entries => entries.forEach(({ target }) => { if (target.fit) target.fit(); }));
+function thumb(html) {
+  const frame = h("iframe", { sandbox: "", tabIndex: -1, title: "Podgląd makiety", srcdoc: html }), box = h("span", { className: "thumb", "aria-hidden": "true" }, frame);
+  box.fit = () => { frame.style.transform = `scale(${box.clientWidth / 1200})`; };
+  observer.observe(box);
+  return box;
+}
+function designCard() {
+  const root = h("div", {}, h("p", { className: "hint" }, "Wczytuję makiety…")), id = job.id, current = epoch;
+  api(`projects/${id}/mockups`).then(options => { if (current === epoch && root.isConnected) designEditor(root, options); }).catch(fail);
+  return root;
+}
+function designEditor(root, options) {
+  const key = `makieta-${job.id}-${job.design.round}`, COLORS = { "--accent": "Akcent", "--background": "Tło", "--surface": "Karty", "--text": "Tekst" };
+  let drafts = {}, picked = options.find(o => o.id === job.design.chosen) || options[0], phone = innerWidth < 640, frame = null, seen = "";
+  try { drafts = JSON.parse(sessionStorage.getItem(key)) || {}; } catch {}
+  const keep = () => { try { sessionStorage.setItem(key, JSON.stringify(drafts)); } catch {} };
+  const html = option => drafts[option.id] || option.html;
+  const send = (action, value) => frame.contentWindow.postMessage({ do: action, value }, "*");
+  const stage = h("div", { className: "stage" }), name = h("span", { className: "name", "aria-live": "polite" });
+  const tool = (label, action, value, title) => h("button", { type: "button", title: title || label, onclick: () => send(action, value) }, label);
+  const tools = { back: tool("← Wcześniej", "move", -1), next: tool("Dalej →", "move", 1), text: tool("Zmień tekst", "text"),
+    remove: tool("Usuń", "remove"), outer: tool("Zaznacz większy", "up", null, "Zaznacz element, w którym jest ten"), undo: tool("Cofnij", "undo") };
+  const colors = Object.entries(COLORS).map(([variable, label]) => {
+    let start = true;
+    const input = h("input", { type: "color", oninput() { send("color", { name: variable, value: input.value, start }); start = false; }, onchange() { start = true; } });
+    return { variable, input, node: h("label", {}, input, label) };
+  });
+  const reset = h("button", { type: "button", onclick() { delete drafts[picked.id]; keep(); open(); } }, "Od nowa");
+  const sizes = [["Komputer", false], ["Telefon", true]].map(([label, value]) => h("button", { type: "button", onclick() { phone = value; stage.fit(); } }, label));
+  const cards = options.map(option => h("button", { type: "button", onclick() { picked = option; open(); } }, thumb(option.html),
+    h("span", {}, h("b", {}, option.name)), h("span", { className: "hint" }, option.description)));
+  stage.fit = () => {
+    const width = phone ? 390 : 1200, scale = Math.min(1, stage.clientWidth / width);
+    Object.assign(frame.style, { width: width + "px", height: stage.clientHeight / scale + "px", transform: `scale(${scale})`, left: Math.max(0, (stage.clientWidth - width * scale) / 2) + "px" });
+    sizes.forEach((button, i) => button.setAttribute("aria-pressed", String(phone === Boolean(i))));
+  };
+  function open() {
+    frame = h("iframe", { sandbox: "allow-scripts", title: "Makieta: " + picked.name, srcdoc: `${html(picked)}<script>(${mockupEditor})()<\/script>` });
+    stage.replaceChildren(frame); stage.fit();
+    cards.forEach((card, i) => card.setAttribute("aria-pressed", String(options[i] === picked)));
+    reset.disabled = !drafts[picked.id];
+  }
+  onFrame = event => {
+    if (event.source !== frame.contentWindow || !event.data) return;
+    if (event.data.kind === "html" && typeof event.data.html === "string") { drafts[picked.id] = event.data.html; reset.disabled = false; return keep(); }
+    if (event.data.kind !== "state") return;
+    const block = event.data.block;
+    name.textContent = block ? String(block.name) : "Kliknij element";
+    tools.back.disabled = !block || block.first; tools.next.disabled = !block || block.last; tools.outer.disabled = !block || block.top;
+    tools.text.disabled = tools.remove.disabled = !block; tools.undo.disabled = !event.data.undo;
+    for (const { variable, input, node } of colors) { const value = event.data.colors[variable]; node.hidden = !value; if (value) input.value = value; }
+  };
+  const feedback = h("textarea", { rows: 2, id: "look", placeholder: "Np. większy przycisk dodawania, bardziej okrągłe rogi" });
+  root.replaceChildren(h("h2", {}, "Wybierz i ułóż wygląd"),
+    h("p", {}, "Przeciągaj elementy myszą albo używaj przycisków. Podwójne kliknięcie zmienia tekst. Pozostałe ekrany dostaną ten sam styl."),
+    options.length > 1 ? h("div", { className: "variants" }, cards) : null,
+    h("div", { className: "toolbar", role: "toolbar", "aria-label": "Zaznaczony element" }, name, Object.values(tools)),
+    stage,
+    h("div", { className: "toolbar", role: "group", "aria-label": "Podgląd i kolory" }, sizes, colors.map(c => c.node), reset),
+    h("div", { className: "actions" }, h("button", { className: "primary", onclick: e => guarded(e.target, () => act("design", { option: picked.id, html: drafts[picked.id] || null })) }, "Zatwierdź wygląd")),
+    h("details", {}, h("summary", {}, "Poproś o inną zmianę"),
+      form(() => act("redesign", { text: feedback.value, option: picked.id, html: drafts[picked.id] || null }), h("label", { htmlFor: "look" }, "Co zmienić"), feedback,
+        h("div", { className: "actions" }, h("button", {}, "Popraw tę makietę"),
+          h("button", { type: "button", onclick: e => guarded(e.target, () => act("redesign", { text: feedback.value })) }, "Pokaż trzy inne")))));
+  observer.observe(stage); open();
+}
+function approvedLook() {
+  const box = h("div", {}), change = h("button", { type: "button", onclick: e => guarded(e.target, () => act("design/reopen", {})) }, job.design ? "Zmień wygląd" : "Przygotuj makiety wyglądu");
+  if (job.design) api(`projects/${job.id}/mockups`).then(options => {
+    const chosen = options.find(o => o.id === job?.design?.chosen);
+    if (chosen && box.isConnected) box.prepend(h("div", { className: "approved" }, thumb(chosen.html)));
+  }).catch(fail);
+  box.append(h("div", { className: "actions" }, change));
+  return [h("h2", {}, "Wygląd"), box];
+}
 function approvalCard() {
   const b = job.brief, host = b.hosting;
   const list = (title, items) => items.length ? [h("h3", {}, title), h("ul", {}, items.map(i => h("li", {}, i)))] : null;
@@ -213,7 +419,7 @@ function approvalCard() {
   const extra = envDetails("Dodaj lub popraw inne zmienne", "Format NAZWA=wartość. Nowa wartość zastępuje poprzednią.");
   return h("div", {}, h("p", {}, b.summary), h("details", {}, h("summary", {}, "Szczegóły projektu"), list("Jak to działa", b.user_flow), list("Funkcje", b.features),
     list("Poza zakresem", b.non_goals), h("h3", {}, "Wygląd"), h("p", {}, b.design), h("h3", {}, "Technologia"), h("p", {}, b.stack)),
-    h("h2", {}, "Co utworzę"), h("ul", {},
+    approvedLook(), h("h2", {}, "Co utworzę"), h("ul", {},
       host.provider === "vercel-github" ? h("li", {}, `Nowe ${host.repo_private ? "prywatne" : "publiczne"} repozytorium GitHub: ${host.project_name}`) : null,
       h("li", {}, `Nowy projekt Vercel: ${host.project_name}, region ${host.region}, z publicznym linkiem`), h("li", {}, `Koszt hostingu: ${host.monthly_cost}`)),
     form(async () => { await act("approve", { env: secrets.env(extra.area.value) }); await secrets.remember(); },
@@ -240,9 +446,11 @@ async function act(action, body) {
   const id = job.id, updated = await api(`projects/${id}/${action}`, body);
   if (job && job.id === id) { job = updated; render(); poll(); }
 }
+function wide(on) { document.querySelectorAll("header, main").forEach(node => node.classList.toggle("wide", on)); }
 function render() {
+  onFrame = null; wide(job.phase === "design" && job.status === "waiting");
   const screen = active(job) ? progressCard() : job.status === "done" ? resultCard() : job.status === "failed" ? failedCard()
-    : job.phase === "approval" ? approvalCard() : job.phase === "deploy" ? supplyCard() : questionsCard();
+    : job.phase === "design" ? designCard() : job.phase === "approval" ? approvalCard() : job.phase === "deploy" ? supplyCard() : questionsCard();
   view.replaceChildren(h("h1", {}, job.brief ? job.brief.title : job.idea.length > 90 ? job.idea.slice(0, 90) + "…" : job.idea), stages(), screen);
 }
 function poll() {
@@ -264,7 +472,7 @@ async function route() {
   const given = location.hash.match(/^#token=([\w-]+)$/);
   if (given) { token = stored(given[1], true); history.replaceState(null, "", location.pathname); }
   const current = epoch, id = location.hash.slice(1);
-  job = null; errorBox.textContent = ""; view.replaceChildren();
+  job = onFrame = null; wide(false); errorBox.textContent = ""; view.replaceChildren();
   if (!token) { $("keys").hidden = $("logout").hidden = true; return loginView(); }
   try {
     if (id && id !== "keys") job = await api("projects/" + id);

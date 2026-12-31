@@ -1,6 +1,6 @@
 """The black box: a resumable state machine from an idea to a live URL.
 
-Phases: interview -> approval -> build -> deploy -> done.
+Phases: interview -> design -> approval -> build -> deploy -> done.
 Status: ready (work to do), running, waiting (needs the user), failed (resumable), done.
 """
 
@@ -28,6 +28,7 @@ WORKFLOW_FILES = (".agents/skills", ".claude/skills", "context/templates")
 MAX_VERIFY_NUDGES = 3
 MAX_REPAIRS = 3
 MIN_TURN_USD = 0.10
+MAX_MOCKUP_CHARS = 200_000
 
 # Artifact that appears when a stage finishes -> what the user is told is happening next.
 MILESTONES = (
@@ -45,7 +46,7 @@ RESERVED = {"GITHUB_TOKEN", "VERCEL_TOKEN", "VERCEL_TEAM_ID", "CLAUDE_CODE_OAUTH
 CLOCK_SLACK_S = 0.05
 PUBLIC_FIELDS = (
     "id", "idea", "phase", "status", "questions", "brief", "url", "repo_url", "error",
-    "cost_usd", "max_usd", "timeline", "summary", "created", "updated",
+    "cost_usd", "max_usd", "timeline", "summary", "created", "updated", "design",
 )
 
 
@@ -88,13 +89,25 @@ class Store:
         except FileNotFoundError:
             raise KeyError(project_id) from None
         # Projects created before the conversation view existed.
-        return {"timeline": [], "round_started": 0, **job}
+        return {"timeline": [], "round_started": 0, "design": None, **job}
 
     def save(self, job: dict) -> None:
         job["updated"] = time.time()
         target = self.path(job["id"]) / "job.json"
         temporary = target.with_suffix(".tmp")
         temporary.write_text(json.dumps(job, ensure_ascii=False, indent=2))
+        temporary.replace(target)
+
+    def mockups(self, project_id: str) -> list[dict]:
+        try:
+            return json.loads((self.path(project_id) / "mockups.json").read_text())
+        except FileNotFoundError:
+            return []
+
+    def save_mockups(self, project_id: str, options: list[dict]) -> None:
+        target = self.path(project_id) / "mockups.json"
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(options, ensure_ascii=False))
         temporary.replace(target)
 
     def all(self) -> list[dict]:
@@ -120,7 +133,7 @@ class Engine:
             "id": make_id(idea), "idea": idea, "phase": "interview", "status": "ready",
             "created": time.time(), "questions": [], "brief": None, "url": None, "repo_url": None,
             "error": None, "summary": None, "timeline": [], "round_started": time.time(), "cost_usd": 0.0, "max_usd": limit,
-            "session_id": None, "inbox": None, "nudges": 0, "repairs": 0, "delivery": {},
+            "session_id": None, "inbox": None, "nudges": 0, "repairs": 0, "delivery": {}, "design": None,
         }
         job["inbox"] = prompts.interview(job["id"], idea, sorted(secrets.for_app(set())))
         self._say(job, "user", idea)
@@ -152,6 +165,46 @@ class Engine:
         self._say(job, "user", feedback.strip())
         self._queue(job, prompts.revision(feedback.strip()))
 
+    def choose_design(self, job: dict, option: str, html: str | None = None) -> None:
+        """Accept one mockup, as proposed or as rearranged by the user."""
+        self._expect(job, "waiting", "design")
+        options, chosen = self._option(job, option)
+        if html is not None:
+            if self._mockup_problem(html):
+                raise FactoryError("Tej makiety nie da się zapisać. Cofnij ostatnią zmianę i spróbuj ponownie.")
+            chosen["html"] = html
+        self.store.save_mockups(job["id"], options)
+        job["design"]["chosen"] = option
+        job.update(phase="approval")
+        self._say(job, "user", f"Wybieram wygląd: {chosen['name']}.")
+        self.store.save(job)
+
+    def reopen_design(self, job: dict) -> None:
+        self._expect(job, "waiting", "approval")
+        if job["design"]:
+            job.update(phase="design")
+            self.store.save(job)
+        else:  # described before mockups existed
+            job.update(phase="design")
+            self._queue(job, prompts.mockups(job["brief"]))
+
+    def redesign(self, job: dict, feedback: str, option: str | None = None, html: str | None = None) -> None:
+        """Have one mockup changed or, without `option`, get three new ones."""
+        self._expect(job, "waiting", "design")
+        feedback = feedback.strip()
+        if option is None:
+            message = prompts.other_mockups(feedback)
+        else:
+            if not feedback:
+                raise FactoryError("Napisz, co zmienić.")
+            _, current = self._option(job, option)
+            if html is not None and self._mockup_problem(html):
+                raise FactoryError("Tej makiety nie da się zapisać. Cofnij ostatnią zmianę i spróbuj ponownie.")
+            message = prompts.adjust_mockup(current["name"], html or current["html"], feedback)
+        job["design"]["adjusting"] = option
+        self._say(job, "user", feedback or "Pokaż inne propozycje.")
+        self._queue(job, message)
+
     def approve(self, job: dict, secrets: Secrets) -> None:
         self._expect(job, "waiting", "approval")
         missing = self.missing_env(job, secrets)
@@ -162,10 +215,16 @@ class Engine:
         if github:
             github.user()
         vercel.check()
+        design = None
+        if job["design"] and job["design"]["chosen"]:
+            _, chosen = self._option(job, job["design"]["chosen"])
+            if not self._write_records(job, {"approved-mockup.html": chosen["html"]}):
+                raise FactoryError("Nie udało się zapisać makiety w folderze projektu.")
+            design = f"context/projects/{job['id']}/approved-mockup.html"
         job.update(phase="build", round_started=time.time())
         self._say(job, "user", "Zatwierdzam, buduj i opublikuj.")
         names = sorted(secrets.for_app(self._declared(job)))
-        self._queue(job, prompts.build(job["id"], job["brief"], names))
+        self._queue(job, prompts.build(job["id"], job["brief"], names, design))
 
     def change(self, job: dict, request: str) -> None:
         """Reopen a live app. The published version stays up until the new one replaces it."""
@@ -189,7 +248,7 @@ class Engine:
         self.store.save(job)
 
     def resume(self, job: dict, max_usd: float | None = None) -> None:
-        self._expect(job, "failed", "interview", "build", "deploy")
+        self._expect(job, "failed", "interview", "design", "build", "deploy")
         if max_usd:
             job["max_usd"] = max_usd
         job.update(status="ready", error=None, nudges=0, repairs=0)
@@ -221,7 +280,7 @@ class Engine:
             if job["id"] in self._agents:
                 raise FactoryError("Ten projekt jest już w trakcie pracy.")
             self._agents[job["id"]] = agent
-        steps = {"interview": self._interview, "build": self._build, "deploy": self._deploy}
+        steps = {"interview": self._interview, "design": self._design, "build": self._build, "deploy": self._deploy}
         try:
             job.update(status="running", error=None)
             self._changed(job)
@@ -259,7 +318,35 @@ class Engine:
             job["inbox"] = f"The brief is not usable: {problem} Fix it and return the full brief again."
             self._nudge(job, "Nie udało się przygotować opisu projektu.")
             return
-        job.update(phase="approval", status="waiting", questions=[], brief=brief, nudges=0)
+        job.update(questions=[], brief=brief, nudges=0)
+        if job["design"] and job["design"]["chosen"]:
+            # A corrected description keeps the look the user already arranged.
+            job.update(phase="approval", status="waiting")
+        else:
+            job.update(phase="design", inbox=prompts.mockups(brief))
+            self._changed(job)
+
+    def _design(self, job: dict, secrets: Secrets, agent: Agent) -> None:
+        self._note(job, "Przygotowuję makiety wyglądu")
+        adjusting = (job["design"] or {}).get("adjusting")
+        received = self._turn(job, secrets, agent, prompts.DESIGN_SCHEMA, "Read").get("options") or []
+        wanted = 1 if adjusting else 3
+        problem = next(filter(None, (self._mockup_problem(o["html"], proposed=True) for o in received)), None)
+        if len(received) != wanted:
+            problem = f"Expected {wanted} entries in `options`, got {len(received)}."
+        if problem:
+            job["inbox"] = f"The mockups are not usable: {problem} Return all requested documents again."
+            self._nudge(job, "Nie udało się przygotować makiet.")
+            return
+        if adjusting:
+            options, current = self._option(job, adjusting)
+            current["html"] = received[0]["html"]
+        else:
+            options = [{"id": str(number), **option} for number, option in enumerate(received, 1)]
+        self.store.save_mockups(job["id"], options)
+        job["design"] = {
+            "chosen": adjusting, "adjusting": None, "round": ((job["design"] or {}).get("round") or 0) + 1}
+        job.update(status="waiting", nudges=0)
 
     def _build(self, job: dict, secrets: Secrets, agent: Agent) -> None:
         self._note(job, "Planuję zmianę" if job["url"] else "Rozpoczynam budowę")
@@ -442,6 +529,23 @@ class Engine:
         return github, publish.Vercel(
             secrets.platform("VERCEL_TOKEN"), secrets.platform("VERCEL_TEAM_ID"))
 
+    def _option(self, job: dict, option: str) -> tuple[list[dict], dict]:
+        options = self.store.mockups(job["id"])
+        for entry in options:
+            if entry["id"] == option:
+                return options, entry
+        raise FactoryError("Nie ma takiej makiety.")
+
+    @staticmethod
+    def _mockup_problem(html: str, proposed: bool = False) -> str | None:
+        if len(html) > MAX_MOCKUP_CHARS:
+            return "A document is too long."
+        if re.search(r"<\s*(script|iframe|object|embed)\b", html, re.IGNORECASE):
+            return "A document contains scripts or embedded content."
+        if proposed and ("</html>" not in html.lower() or html.count("data-block=") < 3):
+            return "A document is incomplete or its elements are not marked with `data-block`."
+        return None
+
     @staticmethod
     def _brief_problem(brief: dict) -> str | None:
         if not publish.valid_name(brief["hosting"]["project_name"]):
@@ -466,7 +570,7 @@ class Engine:
         return None
 
     def _record_deployment(self, job: dict, url: str, sha: str, status: int) -> None:
-        """Complete the workflow's own artifacts, replacing files rather than following links."""
+        """Complete the workflow's own artifacts."""
         folder = self._work(job) / "context/projects" / job["id"]
         if not folder.resolve().is_relative_to(self._work(job).resolve()):
             return
@@ -506,6 +610,13 @@ None recorded.
             documents["intake.md"] = re.sub(
                 r"^status:.*$", "status: deployed", intake.read_text(errors="replace"),
                 count=1, flags=re.MULTILINE)
+        self._write_records(job, documents)
+
+    def _write_records(self, job: dict, documents: dict[str, str]) -> bool:
+        """Put files next to the workflow's artifacts, replacing them rather than following links."""
+        folder = self._work(job) / "context/projects" / job["id"]
+        if not folder.is_dir() or not folder.resolve().is_relative_to(self._work(job).resolve()):
+            return False
         for name, content in documents.items():
             temporary = folder / f".{name}.{random.token_hex(4)}"
             temporary.write_text(content)
@@ -513,6 +624,7 @@ None recorded.
             if account:
                 os.chown(temporary, account.pw_uid, account.pw_gid)
             temporary.replace(folder / name)
+        return True
 
 
 def public_view(job: dict) -> dict:

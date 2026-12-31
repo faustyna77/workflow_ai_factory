@@ -75,11 +75,33 @@ def show_brief(brief: dict) -> None:
     print(f"  - koszt hostingu: {hosting['monthly_cost']}")
 
 
+def choose_design(engine: Engine, job: dict) -> None:
+    options = engine.store.mockups(job["id"])
+    print("\nPropozycje głównego ekranu (otwórz pliki w przeglądarce):")
+    for option in options:
+        # Opened outside the factory page, so the file carries its own restrictions.
+        path = engine.store.path(job["id"]) / f"makieta-{option['id']}.html"
+        path.write_text(
+            "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; "
+            "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com\">"
+            + option["html"])
+        print(f"\n{option['id']}. {option['name']}: {option['description']}\n   {path.as_uri()}")
+    print("\nElementy możesz poprzestawiać w wersji przeglądarkowej (polecenie `faustyna`).")
+    reply = ask("Wpisz numer, aby wybrać, albo napisz, jakie propozycje wolisz: ")
+    if reply in {option["id"] for option in options}:
+        engine.choose_design(job, reply)
+    elif reply:
+        engine.redesign(job, reply)
+
+
 def interact(engine: Engine, job: dict, secrets: Secrets) -> None:
     """Handle one point where the project waits for the user."""
     if job["phase"] == "deploy":
         ask_missing(engine, job, secrets)
         engine.supply(job, secrets)
+        return
+    if job["phase"] == "design":
+        choose_design(engine, job)
         return
     if job["phase"] == "approval":
         show_brief(job["brief"])

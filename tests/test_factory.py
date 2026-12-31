@@ -54,6 +54,14 @@ def brief(provider="vercel-github", env=()):
 
 ASK = {"output": {"status": "questions", "questions": [
     {"id": "q1", "question": "Hosting?", "options": ["Vercel"], "suggestion": "Vercel przez GitHub"}]}}
+PAGE = "<!doctype html><html><head></head><body><h1 data-block='a'>A</h1><p data-block='b'>B</p><p data-block='c'>C</p></body></html>"
+
+
+def looks(*pages):
+    return {"output": {"options": [{"name": f"W{i}", "description": "d", "html": page} for i, page in enumerate(pages, 1)]}}
+
+
+LOOKS = looks(PAGE, PAGE, PAGE)
 VERIFIED = {
     "files": {
         "app/package.json": '{"devDependencies": {"vite": "1"}}', "app/index.html": "<h1>ok</h1>",
@@ -147,9 +155,12 @@ class FactoryCase(unittest.TestCase):
         return {"output": {"status": "ready", "brief": brief(**kwargs)}}
 
     def approved(self, *steps, **kwargs):
-        self.script(self.ready(**kwargs), *steps)
+        self.script(self.ready(**kwargs), LOOKS, *steps)
         job = self.engine.create("Apka o kawie", self.secrets)
         self.engine.advance(job, self.secrets)
+        self.assertEqual((job["phase"], job["status"]), ("design", "waiting"), job["error"])
+        (self.root / "data" / job["id"] / "work/context/projects" / job["id"]).mkdir(parents=True, exist_ok=True)
+        self.engine.choose_design(job, "1")
         self.assertEqual((job["phase"], job["status"]), ("approval", "waiting"), job["error"])
         self.engine.approve(job, self.secrets)
         return job
@@ -157,12 +168,14 @@ class FactoryCase(unittest.TestCase):
 
 class EngineTests(FactoryCase):
     def test_idea_to_live_link_through_github(self):
-        self.script(ASK, self.ready(), {**VERIFIED, "cost": 3})
+        self.script(ASK, self.ready(), {**LOOKS, "files": {"context/projects/PROJECT/interview.md": "x"}}, {**VERIFIED, "cost": 3})
         job = self.engine.create("Apka o kawie", self.secrets)
         self.engine.advance(job, self.secrets)
         self.assertEqual((job["phase"], job["status"]), ("interview", "waiting"))
         self.engine.answer(job, {"q1": ""})
         self.engine.advance(job, self.secrets)
+        arranged = PAGE.replace("<h1 data-block='a'>A</h1>", "")
+        self.engine.choose_design(job, "2", arranged)
         self.engine.approve(job, self.secrets)
         self.engine.advance(job, self.secrets)
 
@@ -180,6 +193,8 @@ class EngineTests(FactoryCase):
         self.assertEqual([e["key"] for e in calls["/v10/projects/prj/env"]], ["DATABASE_URL"])
         records = self.root / "data" / job["id"] / "work/context/projects" / job["id"]
         self.assertIn("status: deployed", (records / "deployment.md").read_text())
+        self.assertEqual((records / "approved-mockup.html").read_text(), arranged)
+        self.assertIn("approved-mockup.html", self.agent_calls()[3]["prompt"])
         self.assertIn("status: deployed", (records / "intake.md").read_text())
 
     def test_secrets_reach_neither_agent_nor_disk(self):
@@ -241,9 +256,10 @@ class EngineTests(FactoryCase):
         self.assertNotIn("/user/repos", [path for _, path, _ in self.cloud["calls"]])
 
     def test_approval_requires_declared_variables(self):
-        self.script(self.ready(env=[{"name": "API_KEY", "description": "x", "required": True}]))
+        self.script(self.ready(env=[{"name": "API_KEY", "description": "x", "required": True}]), LOOKS)
         job = self.engine.create("x", self.secrets)
         self.engine.advance(job, self.secrets)
+        self.engine.choose_design(job, "1")
         with self.assertRaises(MissingEnv) as caught:
             self.engine.approve(job, self.secrets)
         self.assertEqual(caught.exception.names, ["API_KEY"])
@@ -330,6 +346,26 @@ class EngineTests(FactoryCase):
         self.engine.advance(job, self.secrets)
         self.assertIn("poza fabryką", job["error"])
 
+    def test_mockup_is_adjusted_from_the_users_arrangement_and_survives_a_new_description(self):
+        changed = PAGE.replace("C", "Nowe")
+        self.script(self.ready(), looks(PAGE, PAGE + "<script>x</script>", PAGE), LOOKS, looks(changed), self.ready())
+        job = self.engine.create("x", self.secrets)
+        self.engine.advance(job, self.secrets)  # the version with a script is sent back
+        self.assertEqual((job["phase"], job["status"]), ("design", "waiting"), job["error"])
+        self.assertNotIn("<script", json.dumps(self.engine.store.mockups(job["id"])))
+        with self.assertRaises(FactoryError):
+            self.engine.choose_design(job, "1", PAGE + "<script>x</script>")
+        self.engine.redesign(job, "większy przycisk", "2", PAGE.replace("A", "Moje"))
+        self.engine.advance(job, self.secrets)
+        self.assertIn("Moje", self.agent_calls()[-1]["prompt"])
+        self.assertEqual([o["html"] for o in self.engine.store.mockups(job["id"])], [PAGE, changed, PAGE])
+        self.engine.choose_design(job, "2")
+        self.engine.revise(job, "inna nazwa")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual((job["phase"], job["design"]["chosen"]), ("approval", "2"), job["error"])
+        self.engine.reopen_design(job)
+        self.assertEqual((job["phase"], job["status"]), ("design", "waiting"))
+
     def test_public_view_hides_the_inside(self):
         job = self.engine.create("x", self.secrets)
         self.assertFalse({"inbox", "session_id", "delivery"} & set(public_view(job)))
@@ -381,14 +417,18 @@ class ServerTests(FactoryCase):
         self.fail("timed out")
 
     def test_full_flow_over_http(self):
-        self.script(ASK, self.ready(), VERIFIED)
+        self.script(ASK, self.ready(), {**LOOKS, "files": {"context/projects/PROJECT/interview.md": "x"}}, VERIFIED)
         client = self.client()
         created = client.post("/api/projects", json={"idea": "Apka o kawie", "env": "ANTHROPIC_API_KEY=anthropic-key-123"})
         self.assertEqual(created.status_code, 201, created.text)
         path = f"/api/projects/{created.json()['id']}"
         self.wait(client, created.json()["id"])
         client.post(path + "/answers", json={"answers": {"q1": "Vercel"}})
-        job = self.wait(client, created.json()["id"])
+        self.assertEqual(self.wait(client, created.json()["id"])["phase"], "design")
+        self.assertEqual(len(client.get(path + "/mockups").json()), 3)
+        self.assertEqual(client.post(path + "/design", json={"option": "9"}).status_code, 409)
+        job = client.post(path + "/design", json={"option": "1"}).json()
+        self.assertEqual((job["phase"], job["status"]), ("approval", "waiting"))
         self.assertEqual(job["missing_env"], ["GITHUB_TOKEN", "VERCEL_TOKEN"])
         self.assertEqual(client.post(path + "/approve", json={}).status_code, 409)
         reply = client.post(path + "/approve", json={"env": "GITHUB_TOKEN=github-token-123\nVERCEL_TOKEN=vercel-token-123"})

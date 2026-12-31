@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from factory import FactoryError
 from factory import secrets as secret_store
 from factory.agent import has_model_access
-from factory.engine import Engine, MissingEnv, Store, data_dir, public_view
+from factory.engine import MAX_MOCKUP_CHARS, Engine, MissingEnv, Store, data_dir, public_view
 from factory.secrets import PLATFORM, Secrets, parse_env
 
 log = logging.getLogger("factory")
@@ -53,6 +53,17 @@ class Values(BaseModel):
 class Message(BaseModel):
     text: str = Field(min_length=1, max_length=20_000)
     env: str = ENV_TEXT
+
+
+class Mockup(BaseModel):
+    option: str = Field(max_length=10)
+    html: str | None = Field(default=None, max_length=MAX_MOCKUP_CHARS)
+
+
+class Redesign(BaseModel):
+    text: str = Field(default="", max_length=20_000)
+    option: str | None = Field(default=None, max_length=10)
+    html: str | None = Field(default=None, max_length=MAX_MOCKUP_CHARS)
 
 
 class Keys(BaseModel):
@@ -160,7 +171,9 @@ def create_app(
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            # Mockups run in sandboxed frames that inherit this policy; the fonts are for them.
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
             "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -213,7 +226,8 @@ def create_app(
         with runner.lock:
             job = load(project_id)
             action(job, runner.add_env(project_id, env))
-            runner.start(project_id)
+            if job["status"] == "ready":
+                runner.start(project_id)
             return view(job)
 
     @app.post("/api/projects/{project_id}/answers", dependencies=guarded)
@@ -223,6 +237,23 @@ def create_app(
     @app.post("/api/projects/{project_id}/approve", dependencies=guarded)
     def approve(project_id: str, body: Values):
         return act(project_id, body.env, runner.engine.approve)
+
+    @app.get("/api/projects/{project_id}/mockups", dependencies=guarded)
+    def mockups(project_id: str):
+        load(project_id)
+        return runner.store.mockups(project_id)
+
+    @app.post("/api/projects/{project_id}/design", dependencies=guarded)
+    def design(project_id: str, body: Mockup):
+        return act(project_id, "", lambda job, _: runner.engine.choose_design(job, body.option, body.html))
+
+    @app.post("/api/projects/{project_id}/redesign", dependencies=guarded)
+    def redesign(project_id: str, body: Redesign):
+        return act(project_id, "", lambda job, _: runner.engine.redesign(job, body.text, body.option, body.html))
+
+    @app.post("/api/projects/{project_id}/design/reopen", dependencies=guarded)
+    def reopen_design(project_id: str):
+        return act(project_id, "", lambda job, _: runner.engine.reopen_design(job))
 
     @app.post("/api/projects/{project_id}/revise", dependencies=guarded)
     def revise(project_id: str, body: Message):

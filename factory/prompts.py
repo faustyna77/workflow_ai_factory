@@ -56,6 +56,14 @@ INTERVIEW_SCHEMA = _object({
     "brief": BRIEF,
 }, ["status"])
 
+DESIGN_SCHEMA = _object({
+    "options": {"type": "array", "items": _object({
+        "name": {"type": "string", "description": "Two or three words, in the user's language"},
+        "description": {"type": "string", "description": "One plain sentence, in the user's language, on what makes this one different"},
+        "html": {"type": "string", "description": "Complete HTML document"},
+    })},
+})
+
 BUILD_SCHEMA = _object({
     "status": {"type": "string", "enum": ["verified", "blocked"]},
     "summary": _TEXT,
@@ -115,10 +123,77 @@ def revision(feedback: str) -> str:
 </feedback>"""
 
 
-def build(project_id: str, brief: dict, env_names: list[str]) -> str:
-    return f"""The user has just approved this brief, including every technical and design proposal in it:
+MOCKUP_RULES = """Each `html` is one self-contained document that a visual editor lets the user rearrange:
+- Real content in the user's language, sized and worded as in the finished app. No placeholders like "Lorem ipsum".
+- Show the screen in everyday use, with a few example entries. Leave out error messages, empty states, dialogs and
+  other states that would not be visible at that moment.
+- Inline CSS only. No scripts, event handlers, forms that submit, or external files. The only external resource
+  allowed is a Google Fonts stylesheet; the font must cover the user's language. Draw pictures with inline SVG or CSS.
+- Mark every element the user may want to move with `data-block="short name in the user's language"`: sections,
+  cards, form fields, buttons, headings. Nest them where that is natural. Aim for 8 to 25 blocks.
+- The user reorders blocks in the DOM, so layout must follow DOM order: flex, grid with automatic placement, and
+  `gap`. Do not use absolute positioning, `order`, named grid areas, floats, or `:nth-child` styling.
+- Define `--background`, `--surface`, `--text` and `--accent` on `:root` as six-digit hex colours and use them
+  everywhere, because the user can change them. Keep text contrast at WCAG AA.
+- It must work at 1200 px and at 390 px width without horizontal scrolling.
+- Keep each document under 25 kB."""
+
+
+def mockups(brief: dict) -> str:
+    return f"""Before anything is built, the user picks how the app looks. Design its main screen, the one where
+the main flow happens, in exactly three versions that differ in layout and character, not only in colour.
+All three must fit this brief and contain everything the screen needs:
 {json.dumps(brief, ensure_ascii=False, indent=2)}
 
+{MOCKUP_RULES}
+
+Return the three versions in `options`, with names and descriptions in the language of the brief. Do not write
+files or application code."""
+
+
+def adjust_mockup(name: str, html: str, feedback: str) -> str:
+    return f"""The user chose the version "{name}", possibly rearranged it by hand, and asks for the change below.
+Apply it to the document as it is now and keep everything else, including the user's own order, texts and colours.
+<feedback>
+{feedback}
+</feedback>
+<document>
+{html}
+</document>
+
+{MOCKUP_RULES}
+
+Return exactly one entry in `options`: the changed document."""
+
+
+def other_mockups(feedback: str) -> str:
+    return f"""The user wants three different versions of the main screen instead of those. Their remarks, if any:
+<feedback>
+{feedback or 'none'}
+</feedback>
+
+{MOCKUP_RULES}
+
+Return three new versions in `options`."""
+
+
+def _approved_design(path: str) -> str:
+    return f"""
+The user also arranged and approved the look of the main screen: `{path}`. It is the visual contract and takes
+precedence over the brief on appearance; the brief decides what the app does.
+- Reproduce its layout, order of elements, wording, colours, type and spacing. The `data-block` attributes are only
+  editor marks; do not carry them over. Derive the other screens and states from the same visual system.
+- Something the user removed from the screen stays off it. If a function in the brief still needs it, put it in a
+  less prominent place.
+- Base `design-brief.md` on this document. During verification compare the built main screen with it at 1200 px and
+  390 px width and fix the differences.
+"""
+
+
+def build(project_id: str, brief: dict, env_names: list[str], design: str | None = None) -> str:
+    return f"""The user has just approved this brief, including every technical and design proposal in it:
+{json.dumps(brief, ensure_ascii=False, indent=2)}
+{_approved_design(design) if design else ''}
 They authorize bootstrap and implementation in `./app`. Record that in `workflow-input.md`, then follow
 `.claude/skills/faustyna-autopilot/SKILL.md` for project `{project_id}` with scope `through-verify`, running every
 stage in order and writing its artifact. Read each stage's own skill before running it. This approval covers
@@ -138,7 +213,7 @@ Return `verified` only when `verification.md` has `status: verified` backed by c
 Return `blocked` with plain-language questions, in the user's language, only when a decision that is the
 user's to make prevents you from continuing. `summary` is shown to the user next to the link: one or two plain
 sentences, in the language of the brief, saying what the app does and anything that was left unchecked. No file
-names, commands or test counts."""
+names, commands or test counts, and nothing about deployment, which is done by the time the user reads it."""
 
 
 def change(request: str) -> str:

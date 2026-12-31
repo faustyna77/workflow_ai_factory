@@ -9,8 +9,10 @@ The portable source of truth is `.agents/skills/faustyna-workflow/SKILL.md`; `WO
 `faustyna` zamyka cały workflow w czarnej skrzynce. Podajesz pomysł i zmienne środowiskowe, odpowiadasz na kilka pytań (w tym: gdzie hostować), zatwierdzasz opis i dostajesz link do działającej aplikacji. Etapy workflow, prompty i artefakty zostają w środku.
 
 ```text
-pomysł + zmienne → rozmowa → akceptacja → budowa i testy → GitHub + Vercel → link
+pomysł + zmienne → pytania → makieta → akceptacja → budowa i testy → GitHub + Vercel → link
 ```
+
+Przed budową dostajesz trzy makiety głównego ekranu. Wybierasz jedną, przeciągasz elementy, zmieniasz teksty i kolory, a potem zatwierdzasz. Fabryka buduje według tej makiety. Edytor jest częścią programu: nie wymaga Figmy, wtyczki ani serwera MCP.
 
 ### Czego potrzebujesz
 
