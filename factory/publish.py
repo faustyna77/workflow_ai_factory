@@ -1,4 +1,4 @@
-"""Deterministic delivery: GitHub repository, Vercel project, deployment, health check.
+"""Deterministic delivery: GitHub repository, hosting provider, deployment, health check.
 
 The agent never takes part here, so it never needs the delivery credentials.
 """
@@ -8,24 +8,45 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import mimetypes
 import os
 import re
+import secrets as random
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
 from factory import FactoryError
+from factory.agent import agent_account
 from factory.secrets import Secrets
 
 GITHUB_API = "https://api.github.com"
 VERCEL_API = "https://api.vercel.com"
+NETLIFY_API = "https://api.netlify.com/api/v1"
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+
+# Hosting choice -> keys without which the factory cannot carry it out.
+PROVIDER_KEYS = {
+    "vercel-github": ("GITHUB_TOKEN", "VERCEL_TOKEN"),
+    "vercel": ("VERCEL_TOKEN",),
+    "netlify": ("NETLIFY_TOKEN",),
+    "cloudflare": ("CLOUDFLARE_API_TOKEN",),
+    "github": ("GITHUB_TOKEN",),
+    "none": (),
+}
+STATIC_PROVIDERS = {"netlify", "cloudflare"}  # they receive a finished site, with no server part
+SELF_PUBLISHED = {"github", "none"}  # the user hosts the app, so the factory sets no variables
 POLL_S = 5
 DEPLOY_TIMEOUT_S = 25 * 60
+BUILD_TIMEOUT_S = 15 * 60
 HEALTH_ATTEMPTS = 12
 BRANCH = "main"
 
@@ -77,6 +98,9 @@ def _request(service: str, method: str, url: str, token: str, body=None, headers
             except ValueError:
                 payload = {}
             detail = payload.get("error")
+            errors = payload.get("errors")
+            if not detail and isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                detail = errors[0]
             message = (detail.get("message") if isinstance(detail, dict) else None) \
                 or payload.get("message") or error.reason
             raise ApiError(service, error.code, message) from None
@@ -222,6 +246,223 @@ class Vercel:
         if not names:
             raise FactoryError("Vercel nie przypisał publicznego adresu do projektu.")
         return f"https://{names[0]}"
+
+
+class Netlify:
+    def __init__(self, token: str):
+        self.token = token
+
+    def _call(self, method: str, path: str, body=None, headers=None):
+        return _request("Netlify", method, NETLIFY_API + path, self.token, body, headers)
+
+    def check(self) -> None:
+        try:
+            self._call("GET", "/user")
+        except ApiError as error:
+            if error.status in (401, 403):
+                raise FactoryError("NETLIFY_TOKEN jest nieprawidłowy lub wygasł.") from None
+            raise
+
+    def create(self, name: str) -> dict:
+        try:
+            site = self._call("POST", "/sites", {"name": name})
+        except ApiError as error:
+            if error.status != 422:
+                raise
+            # Names are shared by all Netlify users, so a taken one is normal.
+            site = self._call("POST", "/sites", {"name": f"{name[:50]}-{random.token_hex(3)}"})
+        return {"id": site["id"], "url": site.get("ssl_url") or site["url"]}
+
+    def deploy(self, site: dict, files: dict[str, bytes], checkpoint: Callable[[], None]) -> str:
+        digests = {path: hashlib.sha1(data).hexdigest() for path, data in files.items()}
+        deploy = self._call("POST", f"/sites/{site['id']}/deploys", {"files": digests})
+        required = set(deploy.get("required") or [])
+        for path, digest in digests.items():
+            if digest in required:
+                checkpoint()
+                required.discard(digest)
+                self._call("PUT", f"/deploys/{deploy['id']}/files{urllib.parse.quote(path)}", files[path],
+                           {"Content-Type": "application/octet-stream"})
+        deadline = time.monotonic() + DEPLOY_TIMEOUT_S
+        while time.monotonic() < deadline:
+            checkpoint()
+            state = self._call("GET", f"/deploys/{deploy['id']}")
+            if state.get("state") == "ready":
+                return site["url"]
+            if state.get("state") == "error":
+                raise FactoryError(f"Netlify odrzucił wdrożenie: {state.get('error_message') or 'sprawdź panel Netlify'}.")
+            time.sleep(POLL_S)
+        raise FactoryError("Wdrożenie na Netlify trwa zbyt długo. Wznów projekt, aby spróbować ponownie.")
+
+
+class Cloudflare:
+    """Publishes static files as a Worker without code, through the direct upload API."""
+
+    def __init__(self, token: str, account_id: str | None = None):
+        self.token, self.account_id = token, account_id
+
+    def _call(self, method: str, path: str, body=None, headers=None, token: str | None = None):
+        return _request("Cloudflare", method, CLOUDFLARE_API + path, token or self.token, body, headers).get("result")
+
+    def _account(self) -> str:
+        if not self.account_id:
+            accounts = self._call("GET", "/accounts") or []
+            if len(accounts) != 1:
+                raise FactoryError(
+                    ("CLOUDFLARE_API_TOKEN ma dostęp do kilku kont." if accounts
+                     else "CLOUDFLARE_API_TOKEN nie pozwala odczytać konta.")
+                    + " Dodaj zmienną CLOUDFLARE_ACCOUNT_ID z identyfikatorem konta.")
+            self.account_id = accounts[0]["id"]
+        return f"/accounts/{urllib.parse.quote(self.account_id, safe='')}/workers"
+
+    def _subdomain(self) -> str:
+        try:
+            name = (self._call("GET", f"{self._account()}/subdomain") or {}).get("subdomain")
+        except ApiError as error:
+            if error.status != 404:
+                raise
+            name = None
+        if not name:
+            raise FactoryError(
+                "Twoje konto Cloudflare nie ma jeszcze adresu workers.dev. Otwórz raz „Workers & Pages” "
+                "w panelu Cloudflare, ustaw go i spróbuj ponownie.")
+        return name
+
+    def check(self) -> None:
+        try:
+            self._subdomain()
+            self._call("GET", f"{self._account()}/scripts")
+        except ApiError as error:
+            if error.status in (400, 401, 403):
+                raise FactoryError(
+                    "CLOUDFLARE_API_TOKEN jest nieprawidłowy albo nie ma uprawnień. "
+                    "Utwórz go z szablonu „Edit Cloudflare Workers”.") from None
+            raise
+
+    def create(self, name: str) -> dict:
+        # Uploading replaces a Worker of the same name, so a name in use is never taken.
+        taken = {script["id"] for script in self._call("GET", f"{self._account()}/scripts") or []}
+        if name in taken:
+            name = f"{name[:50]}-{random.token_hex(3)}"
+        return {"id": name, "url": f"https://{name}.{self._subdomain()}.workers.dev"}
+
+    def deploy(self, site: dict, files: dict[str, bytes], checkpoint: Callable[[], None]) -> str:
+        base = self._account()
+        script = f"{base}/scripts/{site['id']}"
+        manifest, by_hash = {}, {}
+        for path, data in files.items():
+            digest = hashlib.sha256(data + Path(path).suffix.encode()).hexdigest()[:32]
+            manifest[path] = {"hash": digest, "size": len(data)}
+            by_hash[digest] = (path, data)
+        session = self._call("POST", f"{script}/assets-upload-session", {"manifest": manifest})
+        completion = session["jwt"]
+        for bucket in session.get("buckets") or []:
+            checkpoint()
+            parts = []
+            for digest in bucket:
+                path, data = by_hash[digest]
+                parts.append((digest, digest, _content_type(path), base64.b64encode(data)))
+            body, content_type = _multipart(parts)
+            result = self._call("POST", f"{base}/assets/upload?base64=true", body, {"Content-Type": content_type},
+                                token=session["jwt"])
+            completion = (result or {}).get("jwt") or completion
+        metadata = {"assets": {"jwt": completion, "config": {"html_handling": "auto-trailing-slash"}},
+                    "compatibility_date": "2026-01-01"}
+        body, content_type = _multipart([("metadata", None, "application/json", json.dumps(metadata).encode())])
+        self._call("PUT", script, body, {"Content-Type": content_type})
+        self._call("POST", f"{script}/subdomain", {"enabled": True})
+        return site["url"]
+
+
+def _content_type(path: str) -> str:
+    kind = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    return f"{kind}; charset=utf-8" if kind.startswith("text/") else kind
+
+
+def _multipart(parts: list[tuple[str, str | None, str, bytes]]) -> tuple[bytes, str]:
+    boundary = random.token_hex(16)
+    body = b""
+    for name, filename, content_type, data in parts:
+        file = f'; filename="{filename}"' if filename else ""
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{file}\r\n'
+                 f"Content-Type: {content_type}\r\n\r\n").encode() + data + b"\r\n"
+    return body + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+@contextmanager
+def static_site(repo: Path, checkpoint: Callable[[], None]) -> Iterator[Path]:
+    """Build the committed code in a throwaway folder and yield the folder with the finished site.
+
+    The app's own scripts run here, so they get the agent's account and none of the keys.
+    """
+    with tempfile.TemporaryDirectory(prefix="faustyna-build-") as name:
+        folder = Path(name).resolve()
+        for path in tracked_files(repo):
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / path, folder / path)
+        try:
+            scripts = json.loads((folder / "package.json").read_text()).get("scripts") or {}
+        except (OSError, ValueError, AttributeError):
+            scripts = {}
+        if "build" in scripts:
+            account = agent_account()
+            if account:
+                for path in (folder, *folder.rglob("*")):
+                    os.chown(path, account.pw_uid, account.pw_gid)
+            install = "ci" if (folder / "package-lock.json").exists() else "install"
+            for command in (["npm", install, "--no-audit", "--no-fund"], ["npm", "run", "build"]):
+                _run_build(command, folder, account, checkpoint)
+            candidates = [folder / output for output in ("dist", "build", "out")]
+        else:
+            candidates = [folder]
+        site = next((c for c in candidates if (c / "index.html").is_file() and not c.is_symlink()), None)
+        if not site:
+            raise DeploymentFailed("Budowanie nie utworzyło gotowej strony.",
+                                   "`npm run build` must write a static site with `index.html` to `dist`.")
+        yield site
+
+
+def _run_build(command: list[str], folder: Path, account, checkpoint: Callable[[], None]) -> None:
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ}
+    env.update(HOME=account.pw_dir if account else os.environ.get("HOME", "/"), CI="1")
+    identity = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []} if account else {}
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(command, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True, **identity)
+        deadline = time.monotonic() + BUILD_TIMEOUT_S
+        try:
+            while True:
+                try:
+                    code = process.wait(1)
+                    break
+                except subprocess.TimeoutExpired:
+                    checkpoint()
+                    if time.monotonic() > deadline:
+                        raise FactoryError("Budowanie wersji produkcyjnej trwa zbyt długo.") from None
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        if code:
+            output.seek(0)
+            raise DeploymentFailed("Budowanie wersji produkcyjnej nie powiodło się.",
+                                   f"$ {' '.join(command)}\n" + output.read()[-8000:].decode(errors="replace"))
+
+
+def site_files(site: Path, secrets: Secrets) -> dict[str, bytes]:
+    files = {f"/{relative.as_posix()}": source.read_bytes() for source, relative in app_files(site)}
+    for path, data in files.items():
+        if secrets.found_in(data):
+            raise FactoryError(f"Plik {path} zawiera wartość sekretu. Publikacja wstrzymana.")
+    return files
+
+
+def archive(repo: Path) -> bytes:
+    """The committed code as a ZIP file."""
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=zip", "HEAD"], cwd=repo,
+                          capture_output=True, check=True).stdout
 
 
 def detect_framework(app: Path) -> str | None:

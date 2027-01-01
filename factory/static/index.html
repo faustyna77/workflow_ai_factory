@@ -82,8 +82,8 @@ const $ = id => document.getElementById(id);
 const view = $("view"), errorBox = $("error");
 const STAGES = [["interview", "Pytania"], ["design", "Wygląd"], ["approval", "Zgoda"], ["build", "Budowa"], ["deploy", "Publikacja"]];
 const STATUS = { ready: "w kolejce", running: "w budowie", waiting: "czeka na Ciebie", failed: "zatrzymany", done: "gotowy" };
-const KEY_HELP = { GITHUB_TOKEN: "Token classic z uprawnieniem repo: github.com/settings/tokens", VERCEL_TOKEN: "vercel.com/account/tokens",
-  VERCEL_TEAM_ID: "Tylko dla zespołu na Vercelu.", ANTHROPIC_API_KEY: "Opcjonalnie, zamiast subskrypcji Claude. Ustawiony klucz ma pierwszeństwo i jest rozliczany osobno." };
+const HOSTS = { "vercel-github": "Vercel", vercel: "Vercel", netlify: "Netlify", cloudflare: "Cloudflare" };
+let KEY_HELP = {};
 const active = job => job.status === "running" || job.status === "ready";
 let token = stored(), config = {}, job = null, epoch = 0, timer = 0;
 
@@ -149,7 +149,7 @@ function go(id) {
 }
 
 async function refreshConfig() {
-  config = await api("projects");
+  config = await api("projects"); KEY_HELP = config.key_help;
   $("keys").hidden = !config.local;
   $("logout").hidden = config.local;
 }
@@ -165,13 +165,12 @@ function loginView() {
 }
 function newView() {
   const idea = h("textarea", { id: "idea", required: true, minLength: 3, rows: 5, placeholder: "Np. strona do rezerwacji wizyt dla małego salonu fryzjerskiego" });
-  const missing = ["GITHUB_TOKEN", "VERCEL_TOKEN"].filter(n => !config.preset.includes(n));
-  if (!config.model_ready) missing.unshift("ANTHROPIC_API_KEY");
+  const missing = config.model_ready ? [] : ["ANTHROPIC_API_KEY"];
   const env = h("textarea", { id: "env", className: "mono", rows: 5, spellcheck: false, autocomplete: "off", placeholder: [...missing, "DATABASE_URL"].map(n => n + "=...").join("\n") });
   view.replaceChildren(h("h1", {}, "Co chcesz zbudować?"),
     form(async () => go((await api("projects", { idea: idea.value, env: env.value })).id),
-      h("label", { htmlFor: "idea" }, "Opis projektu"), idea, h("label", { htmlFor: "env" }, "Zmienne środowiskowe"), env,
-      h("p", { className: "hint" }, (missing.length ? `Do publikacji potrzebne: ${missing.join(", ")}. ` : "") + "Dodaj też zmienne swojej aplikacji, po jednej w linii. O brakujące zapytam przed budową."),
+      h("label", { htmlFor: "idea" }, "Opis projektu"), idea, h("label", { htmlFor: "env" }, "Zmienne środowiskowe" + (missing.length ? "" : " (opcjonalnie)")), env,
+      h("p", { className: "hint" }, (missing.length ? `Potrzebny jest ${missing[0]}. ` : "") + "Opcjonalnie: zmienne swojej aplikacji, po jednej w linii. O klucze do miejsca publikacji zapytam, gdy je wybierzesz."),
       !config.model_ready && config.local ? h("p", { className: "hint" }, "Zamiast ANTHROPIC_API_KEY możesz użyć subskrypcji: wpisz w terminalu claude auth login i odśwież stronę.") : null,
       h("div", { className: "actions" }, h("button", { className: "primary" }, "Dalej"))),
     ...(config.projects.length ? [h("h2", {}, "Twoje aplikacje"), h("ul", { className: "list" }, config.projects.map(p => h("li", {},
@@ -181,7 +180,7 @@ function keysView() {
   const names = Object.keys(KEY_HELP), inputs = names.map(name => h("input", { id: "k-" + name, type: "password", autocomplete: "off",
     placeholder: config.preset.includes(name) ? "zapisany" : "" }));
   const save = async values => { await api("keys", { values }); await refreshConfig(); keysView(); };
-  view.replaceChildren(h("h1", {}, "Klucze"), h("p", {}, config.keys_persist
+  view.replaceChildren(h("h1", {}, "Klucze"), h("p", {}, "Nie musisz ich tu wpisywać. Po wyborze miejsca publikacji fabryka poprosi tylko o potrzebne."), h("p", {}, config.keys_persist
     ? "Zapisuję je w magazynie haseł Twojego systemu."
     : "Ten komputer nie ma dostępnego magazynu haseł, więc klucze pamiętam tylko do zamknięcia fabryki."),
     form(() => save(Object.fromEntries(inputs.map((input, i) => [names[i], input.value.trim()]).filter(([, v]) => v))),
@@ -204,11 +203,22 @@ function progressCard() {
 }
 function resultCard() {
   const text = h("textarea", { id: "change", rows: 3, required: true, "aria-label": "Co zmienić" });
-  return h("div", {}, h("p", { className: "link" }, h("a", { href: job.url, target: "_blank", rel: "noopener" }, job.url)), h("p", {}, job.summary),
+  const vars = job.url ? [] : job.brief.env;
+  const download = h("button", { className: job.url || job.repo_url ? "" : "primary", onclick: e => guarded(e.target, async () => {
+    const response = await fetch(`/api/projects/${job.id}/code`, { headers: { Authorization: "Bearer " + token } });
+    if (!response.ok) throw new Error("Nie udało się pobrać kodu.");
+    const link = h("a", { href: URL.createObjectURL(await response.blob()), download: job.brief.hosting.project_name + ".zip" });
+    link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }) }, "Pobierz kod (ZIP)");
+  return h("div", {}, job.url ? h("p", { className: "link" }, h("a", { href: job.url, target: "_blank", rel: "noopener" }, job.url)) : h("h2", {}, "Kod aplikacji jest gotowy"), h("p", {}, job.summary),
+    job.url ? null : h("p", {}, "Instrukcja uruchomienia i publikacji jest w pliku README.md."),
+    vars.length ? [h("p", {}, "Zmienne do ustawienia w miejscu publikacji:"), h("ul", {}, vars.map(e => h("li", {}, h("b", {}, e.name), " – ", e.description)))] : null,
+    job.code_path && !job.url ? h("p", {}, "Folder: ", h("span", { className: "mono" }, job.code_path)) : null,
     job.repo_url ? h("p", {}, "Kod: ", h("a", { href: job.repo_url, target: "_blank", rel: "noopener" }, job.repo_url)) : null,
-    h("div", { className: "actions" }, h("a", { className: "button primary", href: job.url, target: "_blank", rel: "noopener" }, "Otwórz aplikację")),
+    h("div", { className: "actions" }, job.url ? h("a", { className: "button primary", href: job.url, target: "_blank", rel: "noopener" }, "Otwórz aplikację")
+      : job.repo_url ? h("a", { className: "button primary", href: job.repo_url, target: "_blank", rel: "noopener" }, "Otwórz repozytorium") : null, download),
     h("details", {}, h("summary", {}, "Zmień coś w aplikacji"), form(() => act("change", { text: text.value }), text,
-      h("p", { className: "hint" }, "Po udanych testach zmiana zostanie opublikowana pod tym samym adresem."),
+      h("p", { className: "hint" }, job.url ? "Po udanych testach zmiana zostanie opublikowana pod tym samym adresem." : "Po udanych testach dostaniesz nową wersję kodu w tym samym miejscu."),
       h("div", { className: "actions" }, h("button", {}, "Wprowadź zmianę")))));
 }
 function questionsCard() {
@@ -411,20 +421,22 @@ function approvedLook() {
   return [h("h2", {}, "Wygląd"), box];
 }
 function approvalCard() {
-  const b = job.brief, host = b.hosting;
+  const b = job.brief, host = b.hosting, target = HOSTS[host.provider];
   const list = (title, items) => items.length ? [h("h3", {}, title), h("ul", {}, items.map(i => h("li", {}, i)))] : null;
-  const names = [...new Set([...job.missing_env, ...b.env.filter(e => !e.required).map(e => e.name)])];
+  const names = [...new Set([...job.missing_env, ...(target ? b.env.filter(e => !e.required).map(e => e.name) : [])])];
   const secrets = secretInputs(names, job.missing_env, { ...KEY_HELP, ...Object.fromEntries(b.env.map(e => [e.name, e.description])) });
   const feedback = h("textarea", { rows: 3, required: true, "aria-label": "Co poprawić" });
   const extra = envDetails("Dodaj lub popraw inne zmienne", "Format NAZWA=wartość. Nowa wartość zastępuje poprzednią.");
   return h("div", {}, h("p", {}, b.summary), h("details", {}, h("summary", {}, "Szczegóły projektu"), list("Jak to działa", b.user_flow), list("Funkcje", b.features),
     list("Poza zakresem", b.non_goals), h("h3", {}, "Wygląd"), h("p", {}, b.design), h("h3", {}, "Technologia"), h("p", {}, b.stack)),
     approvedLook(), h("h2", {}, "Co utworzę"), h("ul", {},
-      host.provider === "vercel-github" ? h("li", {}, `Nowe ${host.repo_private ? "prywatne" : "publiczne"} repozytorium GitHub: ${host.project_name}`) : null,
-      h("li", {}, `Nowy projekt Vercel: ${host.project_name}, region ${host.region}, z publicznym linkiem`), h("li", {}, `Koszt hostingu: ${host.monthly_cost}`)),
+      job.brief.hosting.provider.includes("github") ? h("li", {}, `Nowe ${host.repo_private ? "prywatne" : "publiczne"} repozytorium GitHub: ${host.project_name}`) : null,
+      target ? [h("li", {}, `Nowy projekt ${target}: ${host.project_name}, z publicznym linkiem`), h("li", {}, `Koszt hostingu: ${host.monthly_cost}`)]
+        : h("li", {}, "Gotowy kod z instrukcją. Aplikację publikujesz samodzielnie.")),
+      h("p", { className: "hint" }, "Wolisz inne miejsce publikacji? Napisz to niżej w „Popraw opis projektu”."),
     form(async () => { await act("approve", { env: secrets.env(extra.area.value) }); await secrets.remember(); },
-      names.length ? h("h2", {}, "Brakujące zmienne") : null, secrets.nodes, extra.node,
-      h("div", { className: "actions" }, h("button", { className: "primary" }, "Zbuduj i opublikuj"))),
+      names.length ? h("h2", {}, target || job.missing_env.length ? "Potrzebne klucze i zmienne" : "Zmienne") : null, secrets.nodes, extra.node,
+      h("div", { className: "actions" }, h("button", { className: "primary" }, target ? "Zbuduj i opublikuj" : "Zbuduj"))),
     h("details", {}, h("summary", {}, "Popraw opis projektu"), form(() => act("revise", { text: feedback.value }), feedback,
       h("div", { className: "actions" }, h("button", {}, "Popraw")))));
 }

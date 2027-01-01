@@ -17,7 +17,21 @@ PLATFORM = (
     "GITHUB_TOKEN",
     "VERCEL_TOKEN",
     "VERCEL_TEAM_ID",
+    "NETLIFY_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
 )
+
+# Where the user gets each key. The page and the command line show the same text.
+KEY_HELP = {
+    "GITHUB_TOKEN": "github.com/settings/tokens – token classic z uprawnieniem repo",
+    "VERCEL_TOKEN": "vercel.com/account/tokens",
+    "VERCEL_TEAM_ID": "Tylko dla zespołu na Vercelu.",
+    "NETLIFY_TOKEN": "app.netlify.com/user/applications – New access token",
+    "CLOUDFLARE_API_TOKEN": "dash.cloudflare.com/profile/api-tokens – szablon Edit Cloudflare Workers",
+    "CLOUDFLARE_ACCOUNT_ID": "Tylko gdy token Cloudflare obejmuje kilka kont.",
+    "ANTHROPIC_API_KEY": "Opcjonalnie, zamiast subskrypcji Claude. Ustawiony klucz ma pierwszeństwo i jest rozliczany osobno.",
+}
 
 
 # Set only when the factory runs on the user's own computer.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from factory.publish import PROVIDER_KEYS
+
 _TEXT = {"type": "string"}
 _LIST = {"type": "array", "items": _TEXT}
 
@@ -42,7 +44,7 @@ BRIEF = _object({
     "stack": _TEXT,
     "env": ENV,
     "hosting": _object({
-        "provider": {"type": "string", "enum": ["vercel-github", "vercel"]},
+        "provider": {"type": "string", "enum": list(PROVIDER_KEYS)},
         "project_name": {"type": "string", "description": "lowercase kebab-case, max 60 characters"},
         "repo_private": {"type": "boolean"},
         "region": _TEXT,
@@ -87,15 +89,25 @@ How the interview works here:
 - Decide technical matters yourself (stack, tests, structure) and record them as proposals. The user approves
   the complete brief, proposals included, on a separate screen before anything is built. That approval is
   the confirmation the skills ask for.
-- The first round must ask where to host the app. Two options are supported: `vercel-github` (code in the
-  user's GitHub repository, hosted on Vercel, redeployed on every push; suggest this one) and `vercel`
-  (uploaded straight to Vercel, no repository). Say so if the user wants something else. For `vercel-github`
-  also settle whether the repository is private.
-- Choose a stack that runs on Vercel. Its file system is not persistent, so stored data needs an external
-  service whose connection details the user can supply, or browser storage when that is enough. Vercel builds
-  every push, so do not propose GitHub Actions.
+- The first round must ask where to publish the app, offering all of these in plain words. The factory asks for
+  the matching access keys later, on its own, so do not ask for accounts or keys:
+  - `vercel-github`: code in the user's GitHub repository, published on Vercel (suggest this one);
+  - `vercel`: published on Vercel, no repository;
+  - `netlify`: published on Netlify; `cloudflare`: published on Cloudflare. Both take apps that run entirely in the
+    browser, with no server part, no secret keys and no shared database;
+  - `github`: only the code, in the user's GitHub repository; the user publishes it wherever they like;
+  - `none`: only the code, in a folder; the user publishes it wherever they like.
+  If the user names another place, such as their own server, offer `github` or `none` with instructions for that
+  place. If the app needs a server part and the user picked `netlify` or `cloudflare`, explain it and ask again.
+  When a repository is created, also settle whether it is private.
+- Choose a stack that runs on the chosen hosting. On Vercel the file system is not persistent, so stored data needs
+  an external service whose connection details the user can supply, or browser storage when that is enough. For
+  `netlify` and `cloudflare` `npm run build` must write a static site to `dist`, client-side routes must use the
+  URL hash, and `brief.env` must be empty. For `github` and `none` fit the stack to where the user plans to host,
+  adding a `Dockerfile` for their own server. Do not propose GitHub Actions.
+- Set `hosting.region` only for Vercel server functions, otherwise to an empty string.
 - In `brief.env` list every variable the app reads at runtime, with a description that says where to obtain
-  it. Prefer fewer. GITHUB_TOKEN, VERCEL_TOKEN and VERCEL_TEAM_ID are reserved for delivery: never list them.
+  it. Prefer fewer. Keys for GitHub and the hosting provider are reserved for delivery: never list them.
 - Never ask for secret values. The user has already supplied these variable names: {', '.join(env_names) or 'none'}.
 
 When everything is settled, write `context/projects/{project_id}/workflow-input.md` and `interview.md` per the
@@ -200,13 +212,15 @@ stage in order and writing its artifact. Read each stage's own skill before runn
 the confirmations the individual stages ask for, so do not stop between stages.
 
 - Put the application, with its manifest at the root, in `./app`. Work only inside the current directory.
-- Set the hosting region from the brief in the app's `vercel.json` when the app has server functions.
+- On Vercel, set the hosting region from the brief in the app's `vercel.json` when the app has server functions.
+- Write `README.md` in the language of the brief: how to run the app, its variables, and, when the hosting is
+  `github` or `none`, step-by-step instructions for publishing it where the user plans to.
 - These variables will have values in production: {', '.join(env_names) or 'none'}. You do not have the values.
   Read them at runtime only, let the build and tests pass without them, and show a clear state when one is
   missing. Keep a `.env.example` with names only.
 - Deployment is outside your task: the operator deploys the approved target after your verification. Do not
   push, deploy, or look for credentials.
-- Do not add GitHub Actions workflows; Vercel builds every push, and pushing workflow files needs a wider token.
+- Do not add GitHub Actions workflows; pushing them needs a wider token.
 - Stop every dev server and background process before you finish.
 
 Return `verified` only when `verification.md` has `status: verified` backed by commands you actually ran.

@@ -9,7 +9,7 @@ The portable source of truth is `.agents/skills/faustyna-workflow/SKILL.md`; `WO
 `faustyna` zamyka cały workflow w czarnej skrzynce. Podajesz pomysł i zmienne środowiskowe, odpowiadasz na kilka pytań (w tym: gdzie hostować), zatwierdzasz opis i dostajesz link do działającej aplikacji. Etapy workflow, prompty i artefakty zostają w środku.
 
 ```text
-pomysł + zmienne → pytania → makieta → akceptacja → budowa i testy → GitHub + Vercel → link
+pomysł + zmienne → pytania → makieta → akceptacja → budowa i testy → publikacja → link
 ```
 
 Przed budową dostajesz trzy makiety głównego ekranu. Wybierasz jedną, przeciągasz elementy, zmieniasz teksty i kolory, a potem zatwierdzasz. Fabryka buduje według tej makiety. Edytor jest częścią programu: nie wymaga Figmy, wtyczki ani serwera MCP.
@@ -19,10 +19,24 @@ Przed budową dostajesz trzy makiety głównego ekranu. Wybierasz jedną, przeci
 | Zmienna | Skąd |
 | --- | --- |
 | Dostęp do Claude | **Subskrypcja:** lokalnie wystarczy zalogowany Claude Code (`claude auth login`), w Dockerze `CLAUDE_CODE_OAUTH_TOKEN` z `claude setup-token`. **Albo** `ANTHROPIC_API_KEY` z [Claude Console](https://platform.claude.com); ustawiony klucz ma pierwszeństwo przed subskrypcją. |
-| `GITHUB_TOKEN` | [Token classic](https://github.com/settings/tokens) z `repo`. Niepotrzebny przy hostingu bez GitHuba. |
-| `VERCEL_TOKEN` | [Vercel → Tokens](https://vercel.com/account/tokens). Dla zespołu dodaj `VERCEL_TEAM_ID`. |
 
-Przy publikacji przez GitHuba zainstaluj raz [aplikację Vercel na GitHubie](https://github.com/apps/vercel) z dostępem do wszystkich repozytoriów. Bez niej Vercel nie zobaczy nowego repozytorium.
+Miejsce publikacji wybierasz w pytaniach. Fabryka prosi potem tylko o klucze do niego:
+
+| Wybór | Wynik | Klucze |
+| --- | --- | --- |
+| Vercel przez GitHuba | link i repozytorium | `GITHUB_TOKEN`, `VERCEL_TOKEN` |
+| Vercel | link | `VERCEL_TOKEN` |
+| Netlify | link; tylko aplikacje bez części serwerowej | `NETLIFY_TOKEN` |
+| Cloudflare | link; tylko aplikacje bez części serwerowej | `CLOUDFLARE_API_TOKEN` |
+| Tylko GitHub | repozytorium z instrukcją; publikujesz samodzielnie | `GITHUB_TOKEN` |
+| Tylko kod | folder i ZIP z instrukcją; publikujesz samodzielnie | żadne |
+
+- `GITHUB_TOKEN`: [token classic](https://github.com/settings/tokens) z `repo`.
+- `VERCEL_TOKEN`: [Vercel → Tokens](https://vercel.com/account/tokens). Dla zespołu dodaj `VERCEL_TEAM_ID`.
+- `NETLIFY_TOKEN`: [Netlify → Personal access tokens](https://app.netlify.com/user/applications).
+- `CLOUDFLARE_API_TOKEN`: [Cloudflare → API Tokens](https://dash.cloudflare.com/profile/api-tokens), szablon „Edit Cloudflare Workers”. Przy kilku kontach dodaj `CLOUDFLARE_ACCOUNT_ID`.
+
+Przy publikacji na Vercelu przez GitHuba zainstaluj raz [aplikację Vercel na GitHubie](https://github.com/apps/vercel) z dostępem do wszystkich repozytoriów. Bez niej Vercel nie zobaczy nowego repozytorium.
 
 ### Na swoim komputerze
 

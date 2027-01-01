@@ -19,14 +19,14 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from factory import FactoryError
+from factory import FactoryError, publish
 from factory import secrets as secret_store
 from factory.agent import has_model_access
 from factory.engine import MAX_MOCKUP_CHARS, Engine, MissingEnv, Store, data_dir, public_view
-from factory.secrets import PLATFORM, Secrets, parse_env
+from factory.secrets import KEY_HELP, PLATFORM, Secrets, parse_env
 
 log = logging.getLogger("factory")
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -158,6 +158,8 @@ def create_app(
         if job["status"] == "waiting" and job["phase"] in ("approval", "deploy"):
             secrets = runner.secrets.get(job["id"], Secrets())
             result["missing_env"] = runner.engine.missing_env(job, secrets)
+        if job["phase"] == "done" and local:
+            result["code_path"] = str(runner.store.path(job["id"]) / "repo")
         return result
 
     @app.exception_handler(FactoryError)
@@ -200,6 +202,7 @@ def create_app(
             "model_ready": has_model_access(Secrets()),
             "preset": [name for name in PLATFORM if Secrets().platform(name)],
             "local": local,
+            "key_help": KEY_HELP,
             "keys_persist": bool(local and secret_store.vault and secret_store.vault.persistent),
             "projects": [row(job) for job in runner.store.all()],
         }
@@ -221,6 +224,12 @@ def create_app(
     @app.get("/api/projects/{project_id}", dependencies=guarded)
     def project(project_id: str):
         return view(load(project_id))
+
+    @app.get("/api/projects/{project_id}/code", dependencies=guarded)
+    def code(project_id: str):
+        if load(project_id)["phase"] != "done":
+            raise HTTPException(409, "Kod będzie dostępny, gdy aplikacja będzie gotowa.")
+        return Response(publish.archive(runner.store.path(project_id) / "repo"), media_type="application/zip")
 
     def act(project_id: str, env: str, action) -> dict:
         with runner.lock:

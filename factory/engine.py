@@ -19,7 +19,7 @@ from typing import Callable
 
 from factory import FactoryError, prompts, publish
 from factory.agent import DEFAULT_MODEL, Agent, AgentFailed, Cancelled, agent_account
-from factory.secrets import Secrets
+from factory.secrets import PLATFORM, Secrets
 
 # The installed package carries its own copy; a checkout uses the files next to it.
 _BUNDLE = Path(__file__).resolve().parent / "bundle"
@@ -42,7 +42,7 @@ MILESTONES = (
     ("verification.md", "Sprawdzam jakość"),
 )
 CHANGE_MILESTONES = (("implementation-plan.md", "Wprowadzam zmianę"),)
-RESERVED = {"GITHUB_TOKEN", "VERCEL_TOKEN", "VERCEL_TEAM_ID", "CLAUDE_CODE_OAUTH_TOKEN"}
+RESERVED = set(PLATFORM) - {"ANTHROPIC_API_KEY"}
 CLOCK_SLACK_S = 0.05
 PUBLIC_FIELDS = (
     "id", "idea", "phase", "status", "questions", "brief", "url", "repo_url", "error",
@@ -211,10 +211,11 @@ class Engine:
         if missing:
             raise MissingEnv(missing)
         # Fail on bad credentials now rather than after an expensive build.
-        github, vercel = self._clients(job, secrets)
+        github, host = self._clients(job, secrets)
         if github:
             github.user()
-        vercel.check()
+        if host:
+            host.check()
         design = None
         if job["design"] and job["design"]["chosen"]:
             _, chosen = self._option(job, job["design"]["chosen"])
@@ -223,13 +224,14 @@ class Engine:
             design = f"context/projects/{job['id']}/approved-mockup.html"
         job.update(phase="build", round_started=time.time())
         self._say(job, "user", "Zatwierdzam, buduj i opublikuj.")
-        names = sorted(secrets.for_app(self._declared(job)))
+        own = self._provider(job) in publish.SELF_PUBLISHED
+        names = sorted(self._declared(job) if own else secrets.for_app(self._declared(job)))
         self._queue(job, prompts.build(job["id"], job["brief"], names, design))
 
     def change(self, job: dict, request: str) -> None:
         """Reopen a live app. The published version stays up until the new one replaces it."""
-        if not job["url"] or job["status"] not in ("done", "failed"):
-            raise FactoryError("Zmiany można zlecić, gdy aplikacja jest już opublikowana.")
+        if not self._delivered(job) or job["status"] not in ("done", "failed"):
+            raise FactoryError("Zmiany można zlecić, gdy aplikacja jest już gotowa.")
         if not request.strip():
             raise FactoryError("Napisz, co zmienić.")
         job.update(phase="build", error=None, nudges=0, repairs=0, round_started=time.time(),
@@ -262,11 +264,11 @@ class Engine:
             agent.cancel()
 
     def missing_env(self, job: dict, secrets: Secrets) -> list[str]:
-        brief = job["brief"]
-        needed = ["VERCEL_TOKEN"]
-        if brief["hosting"]["provider"] == "vercel-github":
-            needed.insert(0, "GITHUB_TOKEN")
-        missing = [name for name in needed if not secrets.platform(name)]
+        """Keys for the hosting the user chose, plus the app's own variables when the factory sets them."""
+        brief, provider = job["brief"], self._provider(job)
+        missing = [name for name in publish.PROVIDER_KEYS[provider] if not secrets.platform(name)]
+        if provider in publish.SELF_PUBLISHED:
+            return missing
         # Variables set by an earlier deployment are still in place on the hosted project.
         present = set(secrets.user) | set(job["delivery"].get("env", ()))
         return missing + [e["name"] for e in brief["env"] if e["required"] and e["name"] not in present]
@@ -349,7 +351,7 @@ class Engine:
         job.update(status="waiting", nudges=0)
 
     def _build(self, job: dict, secrets: Secrets, agent: Agent) -> None:
-        self._note(job, "Planuję zmianę" if job["url"] else "Rozpoczynam budowę")
+        self._note(job, "Planuję zmianę" if self._delivered(job) else "Rozpoczynam budowę")
         output = self._turn(job, secrets, agent, prompts.BUILD_SCHEMA, "default")
         job["summary"] = output["summary"]
         if output["status"] == "blocked" and output.get("questions"):
@@ -361,7 +363,12 @@ class Engine:
             self._nudge(job, "Aplikacja nie przeszła testów jakości.")
             return
         known = self._declared(job) | RESERVED
-        job["brief"]["env"] += [e for e in output.get("new_env") or [] if e["name"] not in known]
+        added = [e for e in output.get("new_env") or [] if e["name"] not in known]
+        if added and self._provider(job) in publish.STATIC_PROVIDERS:
+            job["inbox"] = prompts.not_verified("The hosting serves static files only, so runtime variables are impossible.")
+            self._nudge(job, "Ta zmiana wymaga hostingu z częścią serwerową.")
+            return
+        job["brief"]["env"] += added
         waiting = bool(self.missing_env(job, secrets))
         job.update(phase="deploy", nudges=0, status="waiting" if waiting else "running")
         self._changed(job)
@@ -384,7 +391,8 @@ class Engine:
             if agent.cancelled.is_set():
                 raise Cancelled()
 
-        github, vercel = self._clients(job, secrets)
+        github, host = self._clients(job, secrets)
+        provider = self._provider(job)
         name, delivery = job["brief"]["hosting"]["project_name"], job["delivery"]
         identity = {"name": "App Factory", "email": "app-factory@users.noreply.github.com"}
         if github:
@@ -411,6 +419,34 @@ class Engine:
             publish.push(repo, delivery["repo"]["clone_url"], github.token)
         checkpoint()
 
+        if provider in publish.SELF_PUBLISHED:
+            url = None
+        elif provider in publish.STATIC_PROVIDERS:
+            url = self._publish_static(job, host, repo, secrets, checkpoint)
+        else:
+            url = self._publish_vercel(job, host, github, repo, sha, secrets, checkpoint)
+        if url:
+            self._note(job, "Sprawdzam działanie pod publicznym adresem")
+            status = publish.health_check(url, checkpoint)
+            self._record_deployment(job, url, sha, status)
+        delivery["done"] = True
+        job.update(phase="done", status="done", url=url)
+        self._say(job, "live", job["summary"] or "", url=url)
+
+    def _publish_static(self, job: dict, host, repo: Path, secrets: Secrets, checkpoint) -> str:
+        delivery = job["delivery"]
+        self._note(job, "Buduję wersję produkcyjną")
+        with publish.static_site(repo, checkpoint) as folder:
+            files = publish.site_files(folder, secrets)
+        checkpoint()
+        self._note(job, f"Publikuję na {type(host).__name__}")
+        if "site" not in delivery:
+            delivery["site"] = host.create(job["brief"]["hosting"]["project_name"])
+            self.store.save(job)
+        return host.deploy(delivery["site"], files, checkpoint)
+
+    def _publish_vercel(self, job, vercel, github, repo: Path, sha: str, secrets: Secrets, checkpoint) -> str:
+        name, delivery = job["brief"]["hosting"]["project_name"], job["delivery"]
         self._note(job, "Uruchamiam aplikację na Vercelu")
         if "project_id" not in delivery:
             delivery["project_id"] = vercel.create_project(
@@ -433,12 +469,7 @@ class Engine:
             source = {"files": files}
         deployment_id = vercel.deploy(name, delivery["project_id"], source)
         deployment = vercel.wait(deployment_id, checkpoint, secrets.redact)
-        url = vercel.public_url(delivery["project_id"], deployment)
-        self._note(job, "Sprawdzam działanie pod publicznym adresem")
-        status = publish.health_check(url, checkpoint)
-        self._record_deployment(job, url, sha, status)
-        job.update(phase="done", status="done", url=url)
-        self._say(job, "live", job["summary"] or "", url=url)
+        return vercel.public_url(delivery["project_id"], deployment)
 
     # ---- helpers ------------------------------------------------------
 
@@ -478,7 +509,7 @@ class Engine:
         if job["phase"] != "build":
             return
         folder = self._work(job) / "context/projects" / job["id"]
-        for artifact, message in CHANGE_MILESTONES if job["url"] else MILESTONES:
+        for artifact, message in CHANGE_MILESTONES if self._delivered(job) else MILESTONES:
             if self._fresh(job, folder / artifact):
                 self._note(job, message)
 
@@ -522,12 +553,25 @@ class Engine:
         return {e["name"] for e in job["brief"]["env"]}
 
     @staticmethod
-    def _clients(job: dict, secrets: Secrets):
-        github = None
-        if job["brief"]["hosting"]["provider"] == "vercel-github":
-            github = publish.GitHub(secrets.platform("GITHUB_TOKEN"))
-        return github, publish.Vercel(
-            secrets.platform("VERCEL_TOKEN"), secrets.platform("VERCEL_TEAM_ID"))
+    def _provider(job: dict) -> str:
+        return job["brief"]["hosting"]["provider"]
+
+    @staticmethod
+    def _delivered(job: dict) -> bool:
+        return bool(job["url"] or job["delivery"].get("done"))
+
+    def _clients(self, job: dict, secrets: Secrets):
+        """The GitHub client and the hosting client, each None when the chosen hosting does not use it."""
+        provider, key = self._provider(job), secrets.platform
+        github = publish.GitHub(key("GITHUB_TOKEN")) if "GITHUB_TOKEN" in publish.PROVIDER_KEYS[provider] else None
+        host = None
+        if provider.startswith("vercel"):
+            host = publish.Vercel(key("VERCEL_TOKEN"), key("VERCEL_TEAM_ID"))
+        elif provider == "netlify":
+            host = publish.Netlify(key("NETLIFY_TOKEN"))
+        elif provider == "cloudflare":
+            host = publish.Cloudflare(key("CLOUDFLARE_API_TOKEN"), key("CLOUDFLARE_ACCOUNT_ID"))
+        return github, host
 
     def _option(self, job: dict, option: str) -> tuple[list[dict], dict]:
         options = self.store.mockups(job["id"])
@@ -553,6 +597,9 @@ class Engine:
         used = RESERVED & {e["name"] for e in brief["env"]}
         if used:
             return f"`env` uses reserved names: {', '.join(sorted(used))}. Rename them."
+        if brief["hosting"]["provider"] in publish.STATIC_PROVIDERS and brief["env"]:
+            return ("this hosting serves static files only, so there are no runtime variables. Either redesign the app "
+                    "to work without them or ask the user to choose other hosting.")
         return None
 
     def _verification_problem(self, job: dict) -> str | None:
@@ -579,7 +626,7 @@ class Engine:
         documents = {"deployment.md": f"""---
 project_id: {job['id']}
 status: deployed
-provider: vercel
+provider: {hosting['provider']}
 url: {url}
 revision: {sha}
 updated: {today}
@@ -587,7 +634,7 @@ updated: {today}
 
 ## Deployment target
 
-Vercel project `{hosting['project_name']}` ({hosting['provider']}), branch `{publish.BRANCH}`, production.
+Project `{hosting['project_name']}` on `{hosting['provider']}`, production.
 
 ## Approved action
 
@@ -595,7 +642,7 @@ The user approved this target together with the brief.
 
 ## Deployment result
 
-Vercel reported READY for revision `{sha}`.
+The provider accepted revision `{sha}`.
 
 ## Health evidence
 

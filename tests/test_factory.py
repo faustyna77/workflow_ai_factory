@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from factory import FactoryError, publish
+from factory import FactoryError, prompts, publish
 from factory.vault import Vault
 from factory.engine import Engine, MissingEnv, Store, make_id, public_view
 from factory import secrets as secret_store
@@ -79,11 +79,14 @@ class Cloud(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_PUT(self):
+        self._handle()
+
     def _handle(self):
         state = self.server.state
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path, method = self.path.split("?")[0], self.command
-        body = json.loads(raw) if raw and path != "/v2/files" else raw
+        body = json.loads(raw) if raw and self.headers.get("Content-Type") == "application/json" else raw
         state["calls"].append((method, path, body))
         code, reply = 200, {}
         if path == "/user":
@@ -104,6 +107,27 @@ class Cloud(BaseHTTPRequestHandler):
             reply = [{"created": 1, "text": "Error: boom vercel-token-123"}]
         elif path == "/v9/projects/prj/domains":
             reply = {"domains": [{"name": "kawa.vercel.app", "verified": True}]}
+        elif path == "/sites":
+            if body["name"] == state.get("taken"):
+                code, reply = 422, {"errors": {"name": ["taken"]}}
+            else:
+                reply = {"id": "site", "ssl_url": f"https://{body['name']}.netlify.app"}
+        elif path == "/sites/site/deploys":
+            reply = {"id": "d1", "required": sorted(set(body["files"].values()))}
+        elif path == "/deploys/d1":
+            reply = {"state": "ready"}
+        elif path == "/accounts":
+            reply = {"result": [{"id": "acc"}]}
+        elif path == "/accounts/acc/workers/subdomain":
+            reply = {"result": {"subdomain": "ala"}}
+        elif path == "/accounts/acc/workers/scripts":
+            reply = {"result": [{"id": state.get("taken")}]}
+        elif path.endswith("/assets-upload-session"):
+            reply = {"result": {"jwt": "session-jwt", "buckets": [[f["hash"]] for f in body["manifest"].values()]}}
+        elif path.endswith("/assets/upload"):
+            state["uploads"] = state.get("uploads", 0) + 1
+            state["upload_token"] = self.headers["Authorization"]
+            reply = {"result": {"jwt": "done-jwt"} if state["uploads"] == 2 else {}}
         data = json.dumps(reply).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
@@ -134,7 +158,8 @@ class FactoryCase(unittest.TestCase):
         environment = {"HOME": str(self.root), "PATH": f"{self.root}/bin:{os.environ['PATH']}"}
         for patch in (
             mock.patch.dict(os.environ, environment),
-            mock.patch.multiple(publish, GITHUB_API=base, VERCEL_API=base, POLL_S=0),
+            mock.patch.multiple(publish, GITHUB_API=base, VERCEL_API=base, NETLIFY_API=base,
+                                CLOUDFLARE_API=base, POLL_S=0),
             mock.patch.object(publish, "health_check", return_value=200),
         ):
             patch.start()
@@ -219,6 +244,76 @@ class EngineTests(FactoryCase):
         self.assertNotIn("/user/repos", calls)
         self.assertIn({"file": "index.html", "sha": hashlib.sha1(b"<h1>ok</h1>").hexdigest(), "size": 11},
                       calls["/v13/deployments"]["files"])
+
+    STATIC = {**VERIFIED, "files": {**VERIFIED["files"], "app/package.json": json.dumps({"scripts": {
+        "build": "node -e \"const f=require('fs');f.mkdirSync('dist/a',{recursive:true});"
+                 "f.writeFileSync('dist/index.html','<h1>gotowe</h1>');"
+                 "f.writeFileSync('dist/a/x.js',JSON.stringify(process.env))\""}})}}
+
+    def test_only_the_chosen_provider_asks_for_keys(self):
+        env = [{"name": "API_KEY", "description": "x", "required": True}]
+        for provider, expected in {
+            "vercel-github": ["GITHUB_TOKEN", "VERCEL_TOKEN", "API_KEY"], "vercel": ["VERCEL_TOKEN", "API_KEY"],
+            "netlify": ["NETLIFY_TOKEN"], "cloudflare": ["CLOUDFLARE_API_TOKEN"], "github": ["GITHUB_TOKEN"], "none": [],
+        }.items():
+            static = provider in publish.STATIC_PROVIDERS
+            job = {"brief": brief(provider, () if static else env), "delivery": {}}
+            self.assertEqual(self.engine.missing_env(job, Secrets()), expected, provider)
+        self.assertEqual(set(publish.PROVIDER_KEYS), set(prompts.BRIEF["properties"]["hosting"]["properties"]["provider"]["enum"]))
+
+    def test_netlify_gets_the_built_site(self):
+        self.cloud["taken"] = "kawa"
+        self.secrets = Secrets({"NETLIFY_TOKEN": "netlify-token-123"})
+        job = self.approved(self.STATIC, provider="netlify")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertRegex(job["url"], r"^https://kawa-[0-9a-f]{6}\.netlify\.app$")
+        calls = {path: body for _, path, body in self.cloud["calls"]}
+        self.assertEqual(sorted(calls["/sites/site/deploys"]["files"]), ["/a/x.js", "/index.html"])
+        self.assertEqual(calls["/deploys/d1/files/index.html"], b"<h1>gotowe</h1>")
+        self.assertNotIn(b"netlify-token-123", calls["/deploys/d1/files/a/x.js"])
+        self.assertNotIn("/user/repos", calls)
+
+    def test_cloudflare_gets_the_built_site_without_replacing_a_worker(self):
+        self.cloud["taken"] = "kawa"
+        self.secrets = Secrets({"CLOUDFLARE_API_TOKEN": "cloudflare-token-123"})
+        job = self.approved(self.STATIC, provider="cloudflare")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertRegex(job["url"], r"^https://kawa-[0-9a-f]{6}\.ala\.workers\.dev$")
+        self.assertEqual(self.cloud["upload_token"], "Bearer session-jwt")
+        script = f"/accounts/acc/workers/scripts/{job['delivery']['site']['id']}"
+        put = next(body for method, path, body in self.cloud["calls"] if (method, path) == ("PUT", script))
+        self.assertIn(b'"jwt": "done-jwt"', put)
+        self.assertIn(("POST", script + "/subdomain", {"enabled": True}), self.cloud["calls"])
+
+    def test_failed_production_build_goes_back_to_the_agent(self):
+        self.secrets = Secrets({"NETLIFY_TOKEN": "netlify-token-123"})
+        broken = {**VERIFIED, "files": {**VERIFIED["files"], "app/package.json": '{"scripts": {"build": "echo zepsute && exit 1"}}'}}
+        job = self.approved(broken, self.STATIC, provider="netlify")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual(job["status"], "done", job["error"])
+        self.assertIn("zepsute", self.agent_calls()[-1]["prompt"])
+
+    def test_code_only_needs_no_keys_and_can_be_changed(self):
+        self.secrets = Secrets()
+        env = [{"name": "API_KEY", "description": "x", "required": True}]
+        job = self.approved(VERIFIED, {**VERIFIED, "files": {**VERIFIED["files"], "app/index.html": "nowe"}}, provider="none", env=env)
+        self.assertIn("API_KEY", self.engine.store.load(job["id"])["inbox"])
+        self.engine.advance(job, self.secrets)
+        self.assertEqual((job["status"], job["url"], self.cloud["calls"]), ("done", None, []), job["error"])
+        repo = self.root / "data" / job["id"] / "repo"
+        self.assertTrue(publish.archive(repo).startswith(b"PK"))
+        self.engine.change(job, "zmień")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual((job["status"], (repo / "index.html").read_text()), ("done", "nowe"), job["error"])
+
+    def test_github_only_pushes_the_code_and_deploys_nothing(self):
+        self.secrets = Secrets({"GITHUB_TOKEN": "github-token-123"})
+        job = self.approved(VERIFIED, provider="github")
+        self.engine.advance(job, self.secrets)
+        self.assertEqual((job["status"], job["url"], job["repo_url"]), ("done", None, "https://github.com/ala/kawa"), job["error"])
+        self.assertEqual({path for _, path, _ in self.cloud["calls"]}, {"/user", "/user/repos"})
 
     def test_failed_deployment_goes_back_to_the_agent_with_redacted_log(self):
         self.cloud["states"] = ["ERROR", "READY"]

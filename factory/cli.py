@@ -14,8 +14,9 @@ from pathlib import Path
 from factory import FactoryError
 from factory import secrets as secret_store
 from factory.agent import has_model_access
+from factory import publish
 from factory.engine import Engine, Store
-from factory.secrets import Secrets, parse_env
+from factory.secrets import KEY_HELP, Secrets, parse_env
 
 MIN_NODE = 22
 STATUS = {
@@ -42,8 +43,7 @@ def load_secrets(args) -> Secrets:
 
 def ask_missing(engine: Engine, job: dict, secrets: Secrets) -> None:
     described = {e["name"]: e["description"] for e in job["brief"]["env"]}
-    described.setdefault("GITHUB_TOKEN", "https://github.com/settings/tokens – token classic z `repo`")
-    described.setdefault("VERCEL_TOKEN", "https://vercel.com/account/tokens")
+    described.update(KEY_HELP)
     for name in engine.missing_env(job, secrets):
         print(f"\n{name}: {described.get(name, '')}")
         while not (value := getpass.getpass("  wartość (niewidoczna): ").strip()):
@@ -67,12 +67,16 @@ def show_brief(brief: dict) -> None:
         for entry in brief["env"]:
             optional = "" if entry["required"] else " (opcjonalna)"
             print(f"  - {entry['name']}{optional}: {entry['description']}")
-    print("\nPublikacja (produkcja, link publiczny):")
-    if hosting["provider"] == "vercel-github":
+    provider = hosting["provider"]
+    print("\nCo powstanie:")
+    if "GITHUB_TOKEN" in publish.PROVIDER_KEYS[provider]:
         kind = "prywatne" if hosting["repo_private"] else "PUBLICZNE"
         print(f"  - nowe {kind} repozytorium GitHub: {hosting['project_name']}")
-    print(f"  - nowy projekt Vercel: {hosting['project_name']}, region {hosting['region']}")
-    print(f"  - koszt hostingu: {hosting['monthly_cost']}")
+    if provider in publish.SELF_PUBLISHED:
+        print("  - gotowy kod z instrukcją; aplikację publikujesz samodzielnie")
+    else:
+        print(f"  - nowy projekt {provider.split('-')[0].capitalize()}: {hosting['project_name']}, z publicznym linkiem")
+        print(f"  - koszt hostingu: {hosting['monthly_cost']}")
 
 
 def choose_design(engine: Engine, job: dict) -> None:
@@ -105,7 +109,7 @@ def interact(engine: Engine, job: dict, secrets: Secrets) -> None:
         return
     if job["phase"] == "approval":
         show_brief(job["brief"])
-        reply = ask("\nWpisz `tak`, aby zbudować i opublikować, albo napisz, co zmienić: ")
+        reply = ask("\nWpisz `tak`, aby zbudować, albo napisz, co zmienić: ")
         if reply.lower() == "tak":
             ask_missing(engine, job, secrets)
             engine.approve(job, secrets)
@@ -139,7 +143,7 @@ def drive(engine: Engine, job: dict, secrets: Secrets) -> int:
                 if job["phase"] != "approval":
                     return 1
                 # Most likely a bad credential: ask for the delivery tokens again.
-                for name in ("GITHUB_TOKEN", "VERCEL_TOKEN"):
+                for name in publish.PROVIDER_KEYS[job["brief"]["hosting"]["provider"]]:
                     secrets.user.pop(name, None)
     except (KeyboardInterrupt, EOFError):
         if job["status"] == "running":
@@ -148,7 +152,8 @@ def drive(engine: Engine, job: dict, secrets: Secrets) -> int:
         print(f"\nWstrzymano. Aby wrócić: faustyna resume {job['id']}", file=sys.stderr)
         return 130
     if job["status"] == "done":
-        print(f"\nGotowe: {job['url']}\n{job['summary'] or ''}".rstrip())
+        folder = engine.store.path(job["id"]) / "repo"
+        print(f"\nGotowe: {job['url'] or folder}\n{job['summary'] or ''}".rstrip())
         if job["repo_url"]:
             print(f"Kod:    {job['repo_url']}")
         return 0
